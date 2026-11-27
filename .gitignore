@@ -1,21 +1,56 @@
-# Logs
-logs
+# Log files and data may contain sensitive operational information.
+logs/
 *.log
+*.log.*
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
+private_logs/
+private-logs/
+/data/raw/
+/data/reference/
+/data/processed/*.jsonl
+/data/synthetic/
+/data/privacy/
+/data/processed/privacy/
 
-node_modules
-dist
-dist-ssr
+# Local secrets and environment configuration.
 *.local
 .env
 .env.*
 !.env.example
+*.secret
+secrets/
+credentials/
+credentials.*
+credential.*
+service-account*.json
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
+privacy_mappings/
+*.pseudonym-map.json
+*.privacy-map.json
 
-# Editor directories and files
+node_modules
+dist
+dist-ssr
+
+# Python-generated files and local environments.
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Editor directories and files.
 .vscode/*
 !.vscode/extensions.json
 .idea
