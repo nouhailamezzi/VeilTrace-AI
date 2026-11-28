@@ -12,6 +12,12 @@ if (import.meta.env.DEV && !import.meta.env.PROD) {
   void import('./ai/threatIntelligenceDevTest')
   void import('./ai/promptsDevTest')
   void import('./ai/investigationServiceDevTest')
+  void import('./security/securityRuntimeDevTest')
+  void import('./security/securityEngineDevTest')
+  void import('./context/InvestigationProviderDevTest')
+  void import('./pages/IncidentsPageDevTest')
+  void import('./pages/PrivacyFirewallPageDevTest')
+  void import('./pages/InvestigatorPageDevTest')
 }
 
 createRoot(document.getElementById('root')).render(

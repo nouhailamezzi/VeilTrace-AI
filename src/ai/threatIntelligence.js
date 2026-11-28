@@ -239,24 +239,6 @@ export function createThreatIntelligenceService(dependencies = {}) {
 
     const cachedEntry = cache.get(cveId);
     const lookupStartedAt = now();
-    if (
-      !forceRefresh &&
-      cachedEntry &&
-      cachedEntry.expiresAt > lookupStartedAt
-    ) {
-      return cloneResult(cachedEntry.result, 'cache');
-    }
-    if (cachedEntry) {
-      cache.delete(cveId);
-    }
-
-    if (!isOnline()) {
-      throw new ThreatIntelligenceError(
-        'threatIntel/offline',
-        'NVD lookup requires an internet connection and no fresh cached result is available.'
-      );
-    }
-
     const requestUrl = `${NVD_CVE_ENDPOINT}?cveId=${encodeURIComponent(cveId)}`;
     if (typeof approveQuery !== 'function') {
       throw new ThreatIntelligenceError(
@@ -284,6 +266,24 @@ export function createThreatIntelligenceService(dependencies = {}) {
       throw new ThreatIntelligenceError(
         'threatIntel/approval-denied',
         'The exact NVD query was not approved.'
+      );
+    }
+
+    if (
+      !forceRefresh &&
+      cachedEntry &&
+      cachedEntry.expiresAt > lookupStartedAt
+    ) {
+      return cloneResult(cachedEntry.result, 'cache');
+    }
+    if (cachedEntry) {
+      cache.delete(cveId);
+    }
+
+    if (!isOnline()) {
+      throw new ThreatIntelligenceError(
+        'threatIntel/offline',
+        'NVD lookup requires an internet connection and no fresh cached result is available.'
       );
     }
 

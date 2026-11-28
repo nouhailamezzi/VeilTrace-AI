@@ -4,6 +4,7 @@ import {
   parseInvestigationReport,
   PromptValidationError,
 } from './prompts.js';
+import { validateCloudPayloadV1 } from '../security/cloudPayloadV1.js';
 
 const evidence = [
   { id: 'E-1', content: 'Repeated failed sign-in events were recorded.' },
@@ -195,6 +196,49 @@ export function runPromptsDevTest() {
           }),
         'prompts/invalid-input'
       );
+    }),
+    runCase('cloud payload enforces allowlist and sensitive-content checks', () => {
+      const payload = {
+        schema_version: '1',
+        rule_id: 'R01',
+        severity: 'high',
+        category: 'security',
+        source: 'OpenSSH',
+        entities: {
+          source_ip: 'IP_A1B2C3D4_001',
+          username: 'USER_A1B2C3D4_001',
+        },
+        event_count: 2,
+        relative_time: null,
+        evidence_summary:
+          'Failed password for USER_A1B2C3D4_001 from unknown source.',
+      };
+      assert(
+        validateCloudPayloadV1(payload) === payload,
+        'A valid payload with a scoped pseudonym was rejected.'
+      );
+      for (const evidence_summary of [
+        'Observed 192.0.2.10.',
+        'Observed 2001:db8::1.',
+        'Contact analyst@example.test.',
+        'Call +1 (415) 555-1212.',
+        'Host host.example.test.',
+      ]) {
+        let rejected = false;
+        try {
+          validateCloudPayloadV1({ ...payload, evidence_summary });
+        } catch {
+          rejected = true;
+        }
+        assert(rejected, `Sensitive evidence was accepted: ${evidence_summary}`);
+      }
+      let unexpectedFieldRejected = false;
+      try {
+        validateCloudPayloadV1({ ...payload, raw_log: 'synthetic-only' });
+      } catch {
+        unexpectedFieldRejected = true;
+      }
+      assert(unexpectedFieldRejected, 'An unexpected payload field was accepted.');
     }),
     runCase('parser validates report and uses NVD CVSS provenance', () => {
       const parsed = parseInvestigationReport(

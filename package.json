@@ -4,7 +4,9 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "predev": "node scripts/sync-pyodide-runtime.mjs",
     "dev": "vite",
+    "prebuild": "node scripts/sync-pyodide-runtime.mjs",
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview"
@@ -13,6 +15,7 @@
     "@tailwindcss/vite": "^4.3.5",
     "firebase": "^13.4.0",
     "lucide-react": "^1.80.0",
+    "pyodide": "314.0.8",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-router-dom": "^7.18.7",

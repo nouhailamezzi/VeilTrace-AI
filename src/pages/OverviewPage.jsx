@@ -3,21 +3,21 @@ import {
   Activity,
   ArrowUpRight,
   FileInput,
-  Fingerprint,
+  LockKeyhole,
   ShieldAlert,
   ShieldCheck,
-  Sparkles,
 } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import AIStatusBadge from '../components/AIStatusBadge'
 import EmptyState from '../components/EmptyState'
 import StatCard from '../components/StatCard'
+import useInvestigation from '../context/useInvestigation'
 
 const ThreatActivityChart = lazy(
   () => import('../components/ThreatActivityChart')
 )
 
-function CapabilityRow({ icon: Icon, title, detail }) {
+function CapabilityRow({ icon: Icon, title, detail, status, statusLabel }) {
   return (
     <div className="capability-row">
       <span className="capability-icon" aria-hidden="true">
@@ -27,13 +27,52 @@ function CapabilityRow({ icon: Icon, title, detail }) {
         <strong>{title}</strong>
         <span>{detail}</span>
       </span>
-      <AIStatusBadge status="not-checked" />
+      <AIStatusBadge status={status} label={statusLabel} />
     </div>
   )
 }
 
-function OverviewPage({ activityData = [] }) {
+function buildActivityData(events) {
+  const counts = new Map()
+  for (const event of events) {
+    const time =
+      typeof event.timestamp === 'string' && event.timestamp
+        ? event.timestamp
+        : typeof event.metadata?.timestamp_raw === 'string'
+          ? event.metadata.timestamp_raw
+          : null
+    if (time) {
+      counts.set(time, (counts.get(time) ?? 0) + 1)
+    }
+  }
+  return [...counts].map(([time, activity]) => ({ time, activity }))
+}
+
+function formatDuration(milliseconds) {
+  if (!Number.isFinite(milliseconds)) {
+    return '—'
+  }
+  return milliseconds < 1000
+    ? `${milliseconds} ms`
+    : `${(milliseconds / 1000).toFixed(2)} s`
+}
+
+function OverviewPage() {
   const navigate = useNavigate()
+  const {
+    runtimeStatus,
+    activeInvestigationId,
+    events,
+    alerts,
+    statistics,
+    processingDurationMs,
+  } = useInvestigation()
+  const activityData = buildActivityData(events)
+  const hasResults = Boolean(activeInvestigationId && statistics)
+  const runtimeIsReady = runtimeStatus.status === 'ready'
+  const runtimeIsError =
+    runtimeStatus.status === 'error' ||
+    runtimeStatus.status === 'unavailable'
 
   return (
     <div className="overview-page">
@@ -42,8 +81,9 @@ function OverviewPage({ activityData = [] }) {
           <p className="section-eyebrow">THREAT MONITORING</p>
           <h2>Uncover threats. Keep secrets.</h2>
           <p className="overview-description">
-            A clear view of your security posture starts with trusted evidence.
-            No data source is connected yet.
+            {hasResults
+              ? `${statistics.eventCount} normalized event(s) analyzed locally from ${events[0]?.source ?? 'the selected source'}.`
+              : 'A clear view of your security posture starts with trusted evidence. No investigation is active.'}
           </p>
         </div>
         <button
@@ -60,34 +100,38 @@ function OverviewPage({ activityData = [] }) {
       <section className="stats-grid" aria-label="Security overview metrics">
         <StatCard
           icon={Activity}
-          label="Logs analyzed"
-          value="—"
-          detail="Waiting for a data source"
-          context="No source"
+          label="Parsed events"
+          value={hasResults ? statistics.eventCount : '—'}
+          detail={hasResults ? 'Normalized by the selected parser' : 'No analysis yet'}
+          context={hasResults ? events[0]?.source ?? 'Local' : 'No source'}
           tone="emerald"
         />
         <StatCard
           icon={ShieldAlert}
-          label="Detected incidents"
-          value="—"
-          detail="No incident data available"
-          context="No records"
+          label="Detected alerts"
+          value={hasResults ? statistics.alertCount : '—'}
+          detail={hasResults ? 'Deterministic Python findings' : 'No findings available'}
+          context={hasResults ? 'Local rules' : 'Not analyzed'}
           tone="amber"
         />
         <StatCard
-          icon={Fingerprint}
-          label="Sensitive fields"
-          value="—"
-          detail="No scan has been run"
-          context="Not scanned"
+          icon={Activity}
+          label="Unmatched records"
+          value={hasResults ? statistics.unsupportedRecordCount : '—'}
+          detail={
+            hasResults
+              ? `${statistics.malformedEventCount} malformed event(s)`
+              : 'No parser diagnostics'
+          }
+          context={hasResults ? 'Parser' : 'Not analyzed'}
           tone="cyan"
         />
         <StatCard
-          icon={ShieldCheck}
-          label="Privacy protection"
-          value="Not checked"
-          detail="Firewall status not queried"
-          context="Not checked"
+          icon={LockKeyhole}
+          label="Processing duration"
+          value={hasResults ? formatDuration(processingDurationMs) : '—'}
+          detail={hasResults ? 'Local parse and detection' : 'No runtime execution'}
+          context="This analysis"
           tone="emerald"
         />
       </section>
@@ -100,8 +144,12 @@ function OverviewPage({ activityData = [] }) {
               <h2 id="threat-title">Threat activity</h2>
             </div>
             <span className="panel-state">
-              <span className="state-dot state-dot-muted" />
-              No telemetry
+              <span
+                className={`state-dot${hasResults ? ' state-dot-active' : ' state-dot-muted'}`}
+              />
+              {hasResults
+                ? `${activityData.length} timestamp group(s)`
+                : 'No telemetry'}
             </span>
           </div>
           <div
@@ -124,12 +172,26 @@ function OverviewPage({ activityData = [] }) {
                 <EmptyState
                   icon={Activity}
                   title="No activity to chart"
-                  description="Import logs to see verified threat activity here."
+                  description="No usable source timestamps are available to chart."
                   compact
                 />
               )}
             </div>
           </div>
+          {hasResults && (
+            <div className="overview-severity">
+              <span>Alert severity</span>
+              {['high', 'medium', 'low'].map((severity) => (
+                <span
+                  className={`severity-chip severity-${severity}`}
+                  key={severity}
+                >
+                  <strong>{statistics.alertsBySeverity[severity] ?? 0}</strong>
+                  {severity}
+                </span>
+              ))}
+            </div>
+          )}
         </section>
 
         <section
@@ -139,35 +201,50 @@ function OverviewPage({ activityData = [] }) {
           <div className="panel-heading">
             <div>
               <p className="section-eyebrow">RUNTIME</p>
-              <h2 id="capabilities-title">Hybrid AI capabilities</h2>
+              <h2 id="capabilities-title">Analysis runtime</h2>
             </div>
             <span className="panel-heading-mark" aria-hidden="true">
-              <Sparkles size={17} />
+              <LockKeyhole size={17} />
             </span>
           </div>
           <p className="panel-description">
-            Status checks have not been run. No AI inference has been requested.
+            Imported logs use local deterministic rules. Generative AI is not
+            invoked by this workflow.
           </p>
           <div className="capability-list">
             <CapabilityRow
               icon={ShieldCheck}
-              title="Private AI"
-              detail="On-device inference"
+              title="Python security engine"
+              detail="Browser-local Worker"
+              status={
+                runtimeIsReady
+                  ? 'available'
+                  : runtimeIsError
+                    ? 'unavailable'
+                    : 'not-checked'
+              }
+              statusLabel={runtimeStatus.status}
             />
             <CapabilityRow
               icon={Activity}
-              title="Cloud-assisted AI"
-              detail="Requires firewall and consent"
+              title="Private AI"
+              detail="Not used for log analysis"
+              status="not-checked"
+              statusLabel="Not invoked"
             />
             <CapabilityRow
-              icon={Fingerprint}
-              title="Privacy firewall"
-              detail="Runtime validation"
+              icon={LockKeyhole}
+              title="Cloud AI"
+              detail="External analysis remains blocked"
+              status="not-checked"
+              statusLabel="Blocked"
             />
           </div>
           <div className="capability-note">
             <ShieldCheck size={15} aria-hidden="true" />
-            <span>Private and cloud routes remain separately controlled.</span>
+            <span>
+              Raw logs stay on this device. No AI inference has been requested.
+            </span>
           </div>
         </section>
       </div>
@@ -187,22 +264,49 @@ function OverviewPage({ activityData = [] }) {
             <ArrowUpRight size={15} aria-hidden="true" />
           </button>
         </div>
-        <EmptyState
-          icon={ShieldAlert}
-          title="No incidents yet"
-          description="Incidents will appear after real evidence has been imported and analyzed."
-          action={
-            <button
-              className="text-button"
-              type="button"
-              onClick={() => navigate('/import-logs')}
-            >
-              Import logs to get started
-              <ArrowUpRight size={14} aria-hidden="true" />
-            </button>
-          }
-          compact
-        />
+        {alerts.length === 0 ? (
+          <EmptyState
+            icon={ShieldAlert}
+            title={hasResults ? 'No alerts detected' : 'No findings yet'}
+            description={
+              hasResults
+                ? 'The deterministic rules did not produce an alert for this investigation.'
+                : 'Import synthetic or local log evidence to run the deterministic security engine.'
+            }
+            action={
+              <button
+                className="text-button"
+                type="button"
+                onClick={() => navigate('/import-logs')}
+              >
+                Import logs
+                <ArrowUpRight size={14} aria-hidden="true" />
+              </button>
+            }
+            compact
+          />
+        ) : (
+          <ul className="overview-alert-list">
+            {alerts.slice(0, 4).map((alert) => (
+              <li className="overview-alert-row" key={alert.alert_id}>
+                <span
+                  className={`alert-severity-dot severity-${alert.severity}`}
+                  aria-hidden="true"
+                />
+                <div>
+                  <strong>{alert.rule_name}</strong>
+                  <span>
+                    {alert.category} · {alert.source} · {alert.event_count}{' '}
+                    event(s) · {alert.rule_id}
+                  </span>
+                </div>
+                <span className={`severity-label severity-${alert.severity}`}>
+                  {alert.severity}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
     </div>
   )

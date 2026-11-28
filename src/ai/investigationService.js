@@ -4,21 +4,22 @@ import {
   routeInference,
 } from './hybridRouter.js';
 import {
-  buildCloudAssistedInvestigationPrompt,
   buildPrivateInvestigationPrompt,
+  CLOUD_SUMMARY_EVIDENCE_ID,
   parseInvestigationReport,
   PromptValidationError,
 } from './prompts.js';
-import { lookupCve } from './threatIntelligence.js';
+import { isVerifiedCloudSnapshot } from '../security/securityEngine.js';
 
 const MAX_INCIDENT_JSON_CHARS = 80_000;
 const MAX_VULNERABILITY_IDS = 10;
 const CVE_ID_PATTERN = /^CVE-(\d{4})-(\d{4,})$/i;
 
-const REQUEST_KEYS = ['mode', 'incident', 'vulnerabilityIds'];
+const REQUEST_KEYS = ['mode', 'incident', 'vulnerabilityIds', 'cloudSnapshot'];
 const INCIDENT_KEYS = [
   'incidentSummary',
   'evidence',
+  'events',
   'rawLogs',
   'classification',
   'containsRawConfidentialData',
@@ -35,6 +36,7 @@ const OPTIONS_KEYS = [
   'onDeviceParams',
   'timeoutMs',
   'onDownloadProgress',
+  'initializeIfDownloadable',
 ];
 
 function getNowMs() {
@@ -148,17 +150,6 @@ function cloneJson(value, state = { active: new WeakSet(), chars: 0 }, depth = 0
   return cloned;
 }
 
-function deepFreeze(value) {
-  if (!value || typeof value !== 'object' || Object.isFrozen(value)) {
-    return value;
-  }
-  Object.freeze(value);
-  for (const child of Object.values(value)) {
-    deepFreeze(child);
-  }
-  return value;
-}
-
 function normalizeRequest(request) {
   const record = readRecord(request, 'Investigation request', REQUEST_KEYS);
   const mode = record.mode ?? OPERATING_MODES.PRIVATE_AI;
@@ -166,12 +157,41 @@ function normalizeRequest(request) {
     fail('investigation/invalid-mode', 'Select a supported investigation mode.');
   }
 
-  const incidentRecord = readRecord(record.incident, 'Incident', INCIDENT_KEYS);
+  const incidentRecord =
+    record.incident === undefined &&
+    mode === OPERATING_MODES.CLOUD_ASSISTED_AI
+      ? {}
+      : readRecord(record.incident, 'Incident', INCIDENT_KEYS);
+  const cloudSnapshot = record.cloudSnapshot;
+  if (
+    cloudSnapshot !== undefined &&
+    mode !== OPERATING_MODES.CLOUD_ASSISTED_AI
+  ) {
+    fail(
+      'investigation/invalid-request',
+      'A local privacy snapshot is accepted only for cloud-assisted analysis.',
+    );
+  }
   const incidentSummary = incidentRecord.incidentSummary ?? '';
   if (typeof incidentSummary !== 'string') {
     fail('investigation/invalid-request', 'Incident summary must be text.');
   }
   const evidence = incidentRecord.evidence ?? [];
+  const events =
+    incidentRecord.events === undefined
+      ? undefined
+      : cloneJson(incidentRecord.events);
+  if (
+    events !== undefined &&
+    (mode !== OPERATING_MODES.ESSENTIAL_SECURITY ||
+      !Array.isArray(events) ||
+      events.length > 1_000)
+  ) {
+    fail(
+      'investigation/invalid-events',
+      'Up to 1000 normalized events are accepted only in Essential Security mode.',
+    );
+  }
   const rawLogs =
     incidentRecord.rawLogs === undefined
       ? undefined
@@ -198,10 +218,24 @@ function normalizeRequest(request) {
   const normalizedIncident = {
     incidentSummary,
     evidence: cloneJson(evidence),
+    ...(events === undefined ? {} : { events }),
     ...(rawLogs === undefined ? {} : { rawLogs }),
     ...(classification === undefined ? {} : { classification }),
     containsRawConfidentialData,
   };
+  if (
+    mode === OPERATING_MODES.CLOUD_ASSISTED_AI &&
+    (incidentSummary.trim().length > 0 ||
+      evidence.length > 0 ||
+      events !== undefined ||
+      rawLogs !== undefined ||
+      containsRawConfidentialData)
+  ) {
+    fail(
+      'investigation/cloud-snapshot-only',
+      'Cloud-assisted analysis accepts only a Python-generated privacy snapshot.',
+    );
+  }
   const serializedIncident = JSON.stringify(normalizedIncident);
   if (serializedIncident.length > MAX_INCIDENT_JSON_CHARS) {
     fail('investigation/incident-too-large', 'Incident data exceeds the size limit.');
@@ -246,175 +280,7 @@ function normalizeRequest(request) {
     mode,
     incident: normalizedIncident,
     vulnerabilityIds: normalizedVulnerabilityIds,
-  };
-}
-
-function getFirewallValidator(firewall) {
-  if (typeof firewall?.validateCloudPayload === 'function') {
-    return firewall.validateCloudPayload.bind(firewall);
-  }
-  if (typeof firewall?.validate === 'function') {
-    return firewall.validate.bind(firewall);
-  }
-  return null;
-}
-
-function normalizeSanitizedIncident(sanitizedPrompt, originalEvidence) {
-  if (
-    typeof sanitizedPrompt !== 'string' ||
-    sanitizedPrompt.length === 0 ||
-    sanitizedPrompt.length > MAX_INCIDENT_JSON_CHARS
-  ) {
-    fail(
-      'investigation/firewall-output-invalid',
-      'Privacy firewall must return a bounded sanitized incident JSON envelope.'
-    );
-  }
-
-  let parsed;
-  try {
-    parsed = JSON.parse(sanitizedPrompt);
-  } catch {
-    const evidenceIds = originalEvidence
-      .map((item) => item?.id)
-      .filter(
-        (id) => typeof id === 'string' && sanitizedPrompt.includes(id)
-      );
-    buildPrivateInvestigationPrompt({
-      incidentSummary: sanitizedPrompt,
-      evidence: [],
-    });
-    return {
-      incidentSummary: sanitizedPrompt,
-      evidence: [],
-      evidenceIds: [...new Set(evidenceIds)],
-    };
-  }
-  const record = readRecord(
-    parsed,
-    'Sanitized incident',
-    ['incidentSummary', 'evidence']
-  );
-  if (typeof record.incidentSummary !== 'string' || !Array.isArray(record.evidence)) {
-    fail(
-      'investigation/firewall-output-invalid',
-      'Privacy firewall output must contain a summary and evidence array.'
-    );
-  }
-
-  const sanitizedEvidence = record.evidence;
-  const originalIds = new Set(
-    originalEvidence.map((item) => item?.id).filter((id) => typeof id === 'string')
-  );
-  for (const item of sanitizedEvidence) {
-    if (!item || typeof item.id !== 'string' || !originalIds.has(item.id)) {
-      fail(
-        'investigation/firewall-output-invalid',
-        'Privacy firewall may preserve or remove evidence IDs but cannot add or change them.'
-      );
-    }
-  }
-
-  buildPrivateInvestigationPrompt({
-    incidentSummary: record.incidentSummary,
-    evidence: sanitizedEvidence,
-  });
-  return {
-    incidentSummary: record.incidentSummary,
-    evidence: sanitizedEvidence,
-    evidenceIds: sanitizedEvidence.map((item) => item.id),
-  };
-}
-
-async function validateAndSanitizeIncident(incident, firewall) {
-  const validate = getFirewallValidator(firewall);
-  if (!validate) {
-    return {
-      ok: false,
-      code: 'hybridRouter/privacy-firewall-unavailable',
-      message: 'A privacy firewall is required before cloud prompt construction.',
-    };
-  }
-
-  const rawIncidentData = {
-    incidentSummary: incident.incidentSummary,
-    evidence: incident.evidence,
-    ...(incident.rawLogs === undefined ? {} : { rawLogs: incident.rawLogs }),
-  };
-  const firewallPayload = deepFreeze({
-    prompt: JSON.stringify(rawIncidentData),
-    classification: incident.classification ?? 'untrusted',
-    containsRawConfidentialData:
-      incident.containsRawConfidentialData || incident.rawLogs !== undefined,
-    sanitized: false,
-  });
-
-  let result;
-  try {
-    result = await validate(firewallPayload);
-  } catch (error) {
-    return {
-      ok: false,
-      code: 'hybridRouter/privacy-firewall-failed',
-      message:
-        typeof error?.message === 'string'
-          ? error.message
-          : 'Privacy firewall validation failed.',
-    };
-  }
-  if (result?.allowed !== true) {
-    return {
-      ok: false,
-      code: result?.code ?? 'hybridRouter/privacy-firewall-rejected',
-      message: result?.reason ?? 'Privacy firewall rejected the incident.',
-    };
-  }
-
-  try {
-    return {
-      ok: true,
-      incident: normalizeSanitizedIncident(
-        result.sanitizedPrompt,
-        incident.evidence
-      ),
-    };
-  } catch (error) {
-    return {
-      ok: false,
-      code:
-        typeof error?.code === 'string'
-          ? error.code
-          : 'investigation/firewall-output-invalid',
-      message:
-        typeof error?.message === 'string'
-          ? error.message
-          : 'Privacy firewall returned invalid sanitized data.',
-    };
-  }
-}
-
-function createExactPromptFirewall(firewall, finalPrompt) {
-  const validate = getFirewallValidator(firewall);
-  return {
-    async validateCloudPayload(payload) {
-      const result = await validate(payload);
-      if (result?.allowed !== true) {
-        return result;
-      }
-      if (
-        payload?.prompt !== finalPrompt ||
-        typeof result.sanitizedPrompt !== 'string' ||
-        result.sanitizedPrompt.trim() !== finalPrompt
-      ) {
-        return {
-          allowed: false,
-          code: 'investigation/final-prompt-changed',
-          reason:
-            'The router firewall must approve the exact final prompt without changing it.',
-        };
-      }
-      return { ...result, sanitizedPrompt: finalPrompt };
-    },
+    ...(cloudSnapshot === undefined ? {} : { cloudSnapshot }),
   };
 }
 
@@ -438,6 +304,9 @@ function makeRouteOptions(mode, options) {
     ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.onDownloadProgress
       ? { onDownloadProgress: options.onDownloadProgress }
+      : {}),
+    ...(options.initializeIfDownloadable !== undefined
+      ? { initializeIfDownloadable: options.initializeIfDownloadable }
       : {}),
   };
 }
@@ -485,24 +354,6 @@ function failureResult({
   };
 }
 
-function mapThreatIntelligenceError(error, mode, durationMs) {
-  const code =
-    typeof error?.code === 'string'
-      ? error.code
-      : 'threatIntel/lookup-failed';
-  const approvalFailure =
-    code.includes('approval') || code === 'threatIntel/client-rate-limited';
-  return failureResult({
-    status: approvalFailure ? 'blocked' : 'unavailable',
-    mode,
-    code,
-    message:
-      typeof error?.message === 'string'
-        ? error.message
-        : 'Threat intelligence lookup failed.',
-    durationMs,
-  });
-}
 
 function attachVulnerabilityProvenance(report, intelligence) {
   const records = new Map(
@@ -531,10 +382,9 @@ function normalizeOptions(options) {
  * for deterministic tests; production defaults use the existing router and NVD
  * service interfaces.
  *
- * The cloud firewall contract is the existing `{ allowed, sanitizedPrompt }`
- * shape. Prefer JSON containing `{ incidentSummary, evidence }`; a plain
- * sanitized string is accepted as summary text, with only included original
- * evidence IDs retained for report validation.
+ * Cloud-assisted mode accepts only a verified local Python snapshot and routes
+ * it through the router's explicit-consent gate. It never accepts caller-made
+ * cloud content or exposes an inference executor.
  *
  * @param {{
  *   routeInference?: typeof routeInference,
@@ -543,12 +393,12 @@ function normalizeOptions(options) {
  */
 export function createInvestigationService(dependencies = {}) {
   const route = dependencies.routeInference ?? routeInference;
-  const lookup = dependencies.lookupCve ?? lookupCve;
 
   /**
    * @param {{
    *   mode?: 'PRIVATE_AI' | 'CLOUD_ASSISTED_AI' | 'ESSENTIAL_SECURITY',
-   *   incident: object,
+   *   incident?: object,
+   *   cloudSnapshot?: object,
    *   vulnerabilityIds?: string[]
    * }} request
    * @param {{
@@ -556,7 +406,8 @@ export function createInvestigationService(dependencies = {}) {
    *   consentHandler?: Function,
    *   ruleEngine?: object,
    *   approveNvdQuery?: Function,
-   *   signal?: AbortSignal
+   *   signal?: AbortSignal,
+   *   initializeIfDownloadable?: boolean
    * }} options
    */
   async function investigateIncident(request, options = {}) {
@@ -640,126 +491,35 @@ export function createInvestigationService(dependencies = {}) {
       });
     }
 
-    const firewall = normalizedOptions.privacyFirewall;
-    const consentHandler = normalizedOptions.consentHandler;
-    if (!getFirewallValidator(firewall)) {
+    if (!isVerifiedCloudSnapshot(normalized.cloudSnapshot)) {
       return failureResult({
         status: 'blocked',
         mode,
         code: 'hybridRouter/privacy-firewall-unavailable',
-        message: 'A privacy firewall is required before cloud prompt construction.',
-        durationMs: Math.round(getNowMs() - startedAt),
-      });
-    }
-    if (typeof consentHandler !== 'function') {
-      return failureResult({
-        status: 'blocked',
-        mode,
-        code: 'hybridRouter/consent-handler-unavailable',
-        message: 'A fresh explicit consent handler is required for cloud inference.',
-        durationMs: Math.round(getNowMs() - startedAt),
-      });
-    }
-    if (vulnerabilityIds.length > 0 && typeof normalizedOptions.approveNvdQuery !== 'function') {
-      return failureResult({
-        status: 'blocked',
-        mode,
-        code: 'threatIntel/approval-required',
-        message: 'Separate explicit approval is required for each external NVD query.',
-        durationMs: Math.round(getNowMs() - startedAt),
-      });
-    }
-
-    try {
-      buildPrivateInvestigationPrompt({
-        incidentSummary: incident.incidentSummary,
-        evidence: incident.evidence,
-      });
-    } catch (error) {
-      return failureResult({
-        status: 'invalid_request',
-        mode,
-        code:
-          typeof error?.code === 'string'
-            ? error.code
-            : 'prompts/invalid-input',
         message:
-          typeof error?.message === 'string'
-            ? error.message
-            : 'Incident evidence is invalid.',
+          'Cloud-assisted analysis requires a validated snapshot from the local Python privacy engine.',
         durationMs: Math.round(getNowMs() - startedAt),
       });
     }
-
-    const sanitizedResult = await validateAndSanitizeIncident(incident, firewall);
-    if (!sanitizedResult.ok) {
+    if (vulnerabilityIds.length > 0) {
       return failureResult({
         status: 'blocked',
         mode,
-        code: sanitizedResult.code,
-        message: sanitizedResult.message,
-        durationMs: Math.round(getNowMs() - startedAt),
-      });
-    }
-
-    const vulnerabilityIntelligence = [];
-    for (const cveId of vulnerabilityIds) {
-      try {
-        const record = await lookup(cveId, {
-          approveQuery: normalizedOptions.approveNvdQuery,
-          signal: normalizedOptions.signal,
-        });
-        vulnerabilityIntelligence.push({ ...record, approved: true });
-      } catch (error) {
-        return mapThreatIntelligenceError(
-          error,
-          mode,
-          Math.round(getNowMs() - startedAt)
-        );
-      }
-    }
-
-    let cloudPrompt;
-    try {
-      cloudPrompt = buildCloudAssistedInvestigationPrompt({
-        sanitized: true,
-        incidentSummary: sanitizedResult.incident.incidentSummary,
-        evidence: sanitizedResult.incident.evidence,
-        approvedNvdIntelligence: vulnerabilityIntelligence,
-      });
-    } catch (error) {
-      return failureResult({
-        status: 'blocked',
-        mode,
-        code:
-          typeof error?.code === 'string'
-            ? error.code
-            : 'investigation/sanitized-input-rejected',
+        code: 'investigation/nvd-enrichment-disabled',
         message:
-          typeof error?.message === 'string'
-            ? error.message
-            : 'Sanitized incident information was rejected.',
+          'NVD enrichment is disabled until its approval and cloud-data policy is reconciled.',
         durationMs: Math.round(getNowMs() - startedAt),
-        vulnerabilityIntelligence,
       });
     }
 
     return executeAndNormalize({
       route,
       mode,
-      payload: {
-        prompt: cloudPrompt,
-        sanitized: true,
-        classification: 'sanitized',
-        containsRawConfidentialData: false,
-      },
-      routeOptions: makeRouteOptions(mode, {
-        ...normalizedOptions,
-        privacyFirewall: createExactPromptFirewall(firewall, cloudPrompt),
-      }),
-      evidenceIds: sanitizedResult.incident.evidenceIds,
-      approvedNvdIntelligence: vulnerabilityIntelligence,
-      vulnerabilityIntelligence,
+      payload: normalized.cloudSnapshot,
+      routeOptions: makeRouteOptions(mode, normalizedOptions),
+      evidenceIds: [CLOUD_SUMMARY_EVIDENCE_ID],
+      approvedNvdIntelligence: [],
+      vulnerabilityIntelligence: [],
       startedAt,
     });
   }
@@ -783,7 +543,13 @@ async function executeAndNormalize({
   } catch (error) {
     const durationMs = Math.round(getNowMs() - startedAt);
     return failureResult({
-      status: 'error',
+      status:
+        routeOptions.signal?.aborted ||
+        error?.name === 'AbortError' ||
+        error?.code === 'localAI/aborted' ||
+        error?.code === 'securityRuntime/cancelled'
+          ? 'cancelled'
+          : 'error',
       mode,
       code:
         typeof error?.code === 'string'
@@ -804,11 +570,17 @@ async function executeAndNormalize({
     return {
       ...failureResult({
         status:
-          routeResult?.status === 'blocked' ||
-          routeResult?.status === 'unavailable' ||
-          routeResult?.status === 'rejected'
-            ? routeResult.status
-            : 'error',
+          routeResult?.status === 'cancelled' ||
+          routeResult?.code === 'hybridRouter/consent-denied' ||
+          routeOptions.signal?.aborted ||
+          routeResult?.code === 'localAI/aborted' ||
+          routeResult?.code === 'securityRuntime/cancelled'
+            ? 'cancelled'
+            : routeResult?.status === 'blocked' ||
+                routeResult?.status === 'unavailable' ||
+                routeResult?.status === 'rejected'
+              ? routeResult.status
+              : 'error',
         mode,
         code: routeResult?.code ?? 'hybridRouter/inference-failed',
         message: routeResult?.message ?? 'Hybrid router did not complete inference.',

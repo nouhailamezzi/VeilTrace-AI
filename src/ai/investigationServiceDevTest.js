@@ -1,12 +1,10 @@
-import {
-  createThreatIntelligenceService,
-  NVD_CVE_ENDPOINT,
-} from './threatIntelligence.js';
+import { createThreatIntelligenceService } from './threatIntelligence.js';
 import {
   createInvestigationService,
   INFERENCE_SOURCES,
   OPERATING_MODES,
 } from './investigationService.js';
+import { createSyntheticCloudSnapshot } from '../security/securityDevTestHelpers.js';
 
 const TEST_CVE_ID = 'CVE-2025-1234';
 const TEST_NOW = Date.parse('2026-11-27T00:00:00.000Z');
@@ -65,7 +63,7 @@ function makeReport({ evidenceId = 'E-1', cveId = null } = {}) {
 function routeSuccess(
   text,
   inferenceSource = INFERENCE_SOURCES.ON_DEVICE,
-  model = 'gemini-nano'
+  model = 'mock-on-device-model'
 ) {
   return {
     ok: true,
@@ -76,84 +74,6 @@ function routeSuccess(
     durationMs: 42,
     fallbackReason: null,
     text,
-  };
-}
-
-function createFirewall(sanitizedIncident, observed = {}) {
-  return {
-    async validateCloudPayload(payload) {
-      observed.firewallCalls = (observed.firewallCalls ?? 0) + 1;
-      observed.firewallInputs = observed.firewallInputs ?? [];
-      observed.firewallInputs.push(payload);
-
-      if (payload?.sanitized === false) {
-        return {
-          allowed: true,
-          sanitizedPrompt: JSON.stringify(sanitizedIncident),
-        };
-      }
-      return {
-        allowed: true,
-        sanitizedPrompt: payload.prompt,
-      };
-    },
-  };
-}
-
-function createCloudRouter({ text, observed }) {
-  return async (payload, options) => {
-    observed.routeCalls = (observed.routeCalls ?? 0) + 1;
-    observed.routePayload = payload;
-    observed.routeOptions = options;
-
-    const firewallResult =
-      await options.privacyFirewall.validateCloudPayload(payload);
-    if (firewallResult.allowed !== true) {
-      return {
-        ok: false,
-        status: 'blocked',
-        selectedMode: options.mode,
-        inferenceSource: 'none',
-        model: null,
-        durationMs: 1,
-        fallbackReason: firewallResult.code,
-        code: firewallResult.code,
-        message: firewallResult.reason,
-      };
-    }
-
-    observed.executorPrompt = firewallResult.sanitizedPrompt;
-    const consent = await options.consentHandler(
-      Object.freeze({ ...payload }),
-      {
-        sanitizedPrompt: firewallResult.sanitizedPrompt,
-        payloadFingerprint: 'mock-payload-fingerprint',
-      }
-    );
-    if (consent !== true) {
-      return {
-        ok: false,
-        status: 'blocked',
-        selectedMode: options.mode,
-        inferenceSource: 'none',
-        model: null,
-        durationMs: 2,
-        fallbackReason: 'hybridRouter/consent-denied',
-        code: 'hybridRouter/consent-denied',
-        message: 'Explicit cloud consent was denied.',
-      };
-    }
-
-    return {
-      ok: true,
-      status: 'success',
-      selectedMode: options.mode,
-      inferenceSource: INFERENCE_SOURCES.IN_CLOUD,
-      model: 'mock-cloud-model',
-      durationMs: 23,
-      fallbackReason: null,
-      text,
-    };
   };
 }
 
@@ -237,6 +157,8 @@ export async function runInvestigationServiceDevTest() {
   }
 
   const cases = [];
+  const snapshotContext = await createSyntheticCloudSnapshot();
+  const cloudSnapshot = snapshotContext.snapshot;
 
   cases.push(
     await runAsyncCase('successful private investigation', async () => {
@@ -248,96 +170,108 @@ export async function runInvestigationServiceDevTest() {
           return routeSuccess(makeReport());
         },
       });
-      const result = await service.investigateIncident({
-        mode: OPERATING_MODES.PRIVATE_AI,
-        incident: {
-          incidentSummary: 'Review this local incident.',
-          evidence: TEST_EVIDENCE,
+      const result = await service.investigateIncident(
+        {
+          mode: OPERATING_MODES.PRIVATE_AI,
+          incident: {
+            incidentSummary: 'Review this local incident.',
+            evidence: TEST_EVIDENCE,
+          },
         },
-      });
+        { initializeIfDownloadable: false }
+      );
       assert(result.ok && result.status === 'success', 'Private investigation did not succeed.');
       assert(
         result.inferenceSource === INFERENCE_SOURCES.ON_DEVICE,
         'Private source was not preserved.'
       );
-      assert(result.model === 'gemini-nano' && result.durationMs === 42, 'Inference metadata changed.');
+      assert(
+        result.model === 'mock-on-device-model' && result.durationMs === 42,
+        'Mocked inference metadata was not preserved.'
+      );
       assert(result.report?.observedFacts[0].evidenceReferences[0] === 'E-1', 'Report did not validate.');
       assert(observed.options.mode === OPERATING_MODES.PRIVATE_AI, 'Private mode was not routed.');
+      assert(
+        observed.options.initializeIfDownloadable === false,
+        'Private inference was allowed to download without an explicit user action.'
+      );
     })
   );
 
   cases.push(
-    await runAsyncCase('approved sanitized cloud investigation', async () => {
-      const observed = {};
-      const nvd = createNvdService(observed);
-      const firewall = createFirewall(
-        {
-          incidentSummary: 'Sanitized sign-in anomaly.',
-          evidence: [
-            { id: 'E-1', content: 'Repeated failed sign-in events.' },
-          ],
-        },
-        observed
-      );
-      const service = createInvestigationService({
-        lookupCve: nvd.lookupCve,
-        routeInference: createCloudRouter({
-          text: makeReport({ cveId: TEST_CVE_ID }),
-          observed,
-        }),
-      });
-      let nvdApprovalCalls = 0;
+    await runAsyncCase('verified snapshots route through fresh consent before the production gate', async () => {
+      let routeCalls = 0;
       let consentCalls = 0;
+      let receivedSnapshot;
+      const service = createInvestigationService({
+        routeInference: async (payload, options) => {
+          routeCalls += 1;
+          receivedSnapshot = payload;
+          assert(
+            typeof options.consentHandler === 'function' &&
+              options.hybridExecutor === undefined &&
+              options.allowMockCloudExecutorForTests === undefined,
+            'Cloud service exposed a cloud executor or omitted explicit consent.'
+          );
+          const receipt = await options.consentHandler(payload, {
+            contentFingerprint: 'synthetic-fingerprint',
+          });
+          assert(
+            receipt.approved === true &&
+              receipt.contentFingerprint === 'synthetic-fingerprint',
+            'Fresh consent was not bound to the exact router fingerprint.'
+          );
+          return {
+            ok: false,
+            status: 'blocked',
+            inferenceSource: INFERENCE_SOURCES.NONE,
+            durationMs: 1,
+            code: 'hybridRouter/cloud-analysis-disabled',
+            message: 'Cloud inference remains disabled in this build.',
+          };
+        },
+      });
       const result = await service.investigateIncident(
         {
           mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
-          incident: {
-            incidentSummary: 'Raw incident summary.',
-            evidence: TEST_EVIDENCE,
-          },
-          vulnerabilityIds: [TEST_CVE_ID],
+          cloudSnapshot,
         },
         {
-          privacyFirewall: firewall,
-          consentHandler: (_payload, context) => {
+          consentHandler: async (_snapshot, { contentFingerprint }) => {
             consentCalls += 1;
-            return context.sanitizedPrompt === observed.executorPrompt;
-          },
-          approveNvdQuery: (query) => {
-            nvdApprovalCalls += 1;
-            return (
-              query.method === 'GET' &&
-              query.cveId === TEST_CVE_ID &&
-              query.url === `${NVD_CVE_ENDPOINT}?cveId=${TEST_CVE_ID}`
-            );
+            return Object.freeze({
+              approved: true,
+              contentFingerprint,
+            });
           },
         }
       );
-      assert(result.ok && result.status === 'success', 'Approved cloud investigation failed.');
+      assert(!result.ok && result.status === 'blocked', 'Cloud execution was not blocked.');
       assert(
-        result.inferenceSource === INFERENCE_SOURCES.IN_CLOUD,
-        'Cloud source was not preserved.'
-      );
-      assert(observed.fetchCalls === 1 && nvdApprovalCalls === 1, 'NVD approval/query count was incorrect.');
-      assert(consentCalls === 1, 'Cloud consent was not required exactly once.');
-      assert(result.vulnerabilityIntelligence[0].source === 'live', 'NVD provenance was lost.');
-      assert(
-        result.report.relevantVulnerabilities[0].cvssScore === 8.1 &&
-          result.report.relevantVulnerabilities[0].retrievedAt ===
-            new Date(TEST_NOW).toISOString(),
-        'NVD values or retrieval provenance were not preserved.'
+        result.code === 'hybridRouter/cloud-analysis-disabled' &&
+          routeCalls === 1 &&
+          consentCalls === 1 &&
+          receivedSnapshot === cloudSnapshot,
+        'The exact verified snapshot did not pass through fresh consent and the cloud-disabled router.'
       );
     })
   );
 
   cases.push(
-    await runAsyncCase('plain firewall output preserves only included evidence IDs', async () => {
+    await runAsyncCase('caller firewall cannot authorize incident-authored cloud data', async () => {
       const observed = {};
+      let routeCalls = 0;
+      const firewall = {
+        async validateCloudPayload() {
+          observed.firewallCalls = (observed.firewallCalls ?? 0) + 1;
+          return { allowed: true, sanitizedPrompt: 'Sanitized synthetic incident.' };
+        },
+      };
       const service = createInvestigationService({
-        routeInference: createCloudRouter({
-          text: makeReport(),
-          observed,
-        }),
+        routeInference: async () => {
+          routeCalls += 1;
+          return routeSuccess(makeReport(), INFERENCE_SOURCES.IN_CLOUD, 'mock-cloud-model');
+        },
       });
       const result = await service.investigateIncident(
         {
@@ -348,91 +282,87 @@ export async function runInvestigationServiceDevTest() {
           },
         },
         {
-          privacyFirewall: {
-            async validateCloudPayload(payload) {
-              return {
-                allowed: true,
-                sanitizedPrompt:
-                  payload.sanitized === false
-                    ? 'Sanitized incident narrative for E-1.'
-                    : payload.prompt,
-              };
-            },
-          },
-          consentHandler: (_payload, context) =>
-            context.sanitizedPrompt === observed.executorPrompt,
+          privacyFirewall: firewall,
+          consentHandler: () => true,
         }
       );
-      assert(result.ok, 'Plain sanitized firewall output was rejected.');
       assert(
-        result.report.evidenceReferences.length === 1 &&
-          result.report.evidenceReferences[0] === 'E-1',
-        'Evidence context did not match IDs retained by the firewall output.'
+        !result.ok &&
+          result.status === 'invalid_request' &&
+          result.code === 'investigation/cloud-snapshot-only',
+        'Caller-authored incident data was accepted for cloud analysis.'
+      );
+      assert(
+        observed.firewallCalls === undefined && routeCalls === 0,
+        'Caller firewall output reached a route or was treated as a verified snapshot.'
       );
     })
   );
 
   cases.push(
-    await runAsyncCase('missing firewall blocks cloud before routing', async () => {
+    await runAsyncCase('missing verified privacy snapshot blocks cloud before routing', async () => {
       let routeCalls = 0;
       const service = createInvestigationService({
         routeInference: async () => {
           routeCalls += 1;
-          return routeSuccess(
-            makeReport(),
-            INFERENCE_SOURCES.IN_CLOUD,
-            'mock-cloud-model'
-          );
+          return routeSuccess(makeReport(), INFERENCE_SOURCES.IN_CLOUD, 'mock-cloud-model');
         },
       });
       const result = await service.investigateIncident(
-        {
-          mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
-          incident: {
-            incidentSummary: 'Incident summary.',
-            evidence: TEST_EVIDENCE,
-          },
-        },
+        { mode: OPERATING_MODES.CLOUD_ASSISTED_AI },
         { consentHandler: () => true }
       );
-      assert(!result.ok && result.status === 'blocked', 'Missing firewall was not blocked.');
+      assert(!result.ok && result.status === 'blocked', 'Missing snapshot was not blocked.');
       assert(
         result.code === 'hybridRouter/privacy-firewall-unavailable' && routeCalls === 0,
-        'Request reached routing without a firewall.'
+        'Request reached routing without local privacy validation.'
       );
     })
   );
 
   cases.push(
-    await runAsyncCase('denied cloud consent blocks execution', async () => {
-      const observed = {};
+    await runAsyncCase('denied cloud consent is surfaced as cancellation without executor access', async () => {
+      let routeCalls = 0;
+      let consentCalls = 0;
       const service = createInvestigationService({
-        routeInference: createCloudRouter({
-          text: makeReport(),
-          observed,
-        }),
+        routeInference: async (payload, options) => {
+          routeCalls += 1;
+          const receipt = await options.consentHandler(payload, {
+            contentFingerprint: 'synthetic-denied-fingerprint',
+          });
+          assert(receipt.approved === false, 'Denied consent was not preserved.');
+          return {
+            ok: false,
+            status: 'blocked',
+            inferenceSource: INFERENCE_SOURCES.NONE,
+            durationMs: 1,
+            code: 'hybridRouter/consent-denied',
+            message: 'Cloud consent was denied.',
+          };
+        },
       });
       const result = await service.investigateIncident(
         {
           mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
-          incident: {
-            incidentSummary: 'Incident summary.',
-            evidence: TEST_EVIDENCE,
-          },
+          cloudSnapshot,
         },
         {
-          privacyFirewall: createFirewall(
-            {
-              incidentSummary: 'Sanitized incident summary.',
-              evidence: TEST_EVIDENCE,
-            },
-            observed
-          ),
-          consentHandler: () => false,
+          consentHandler: () => {
+            consentCalls += 1;
+            return Object.freeze({
+              approved: false,
+              contentFingerprint: 'synthetic-denied-fingerprint',
+            });
+          },
         }
       );
-      assert(!result.ok && result.status === 'blocked', 'Denied consent was not blocked.');
-      assert(result.code === 'hybridRouter/consent-denied', 'Consent failure code changed.');
+      assert(!result.ok && result.status === 'cancelled', 'Denied consent was not surfaced as cancellation.');
+      assert(
+        result.code === 'hybridRouter/consent-denied' &&
+          consentCalls === 1 &&
+          routeCalls === 1,
+        'Denied consent was not passed through the router without an executor.'
+      );
     })
   );
 
@@ -502,44 +432,39 @@ export async function runInvestigationServiceDevTest() {
   );
 
   cases.push(
-    await runAsyncCase('unapproved NVD query never reaches fetch or AI', async () => {
+    await runAsyncCase('disabled NVD enrichment never reaches lookup or AI', async () => {
       const observed = {};
       const nvd = createNvdService(observed);
+      let routeCalls = 0;
+      let approvalCalls = 0;
       const service = createInvestigationService({
         lookupCve: nvd.lookupCve,
         routeInference: async () => {
-          observed.routeCalls = (observed.routeCalls ?? 0) + 1;
-          return routeSuccess(
-            makeReport(),
-            INFERENCE_SOURCES.IN_CLOUD,
-            'mock-cloud-model'
-          );
+          routeCalls += 1;
+          return routeSuccess(makeReport(), INFERENCE_SOURCES.IN_CLOUD, 'mock-cloud-model');
         },
       });
       const result = await service.investigateIncident(
         {
           mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
-          incident: {
-            incidentSummary: 'Incident summary.',
-            evidence: TEST_EVIDENCE,
-          },
+          cloudSnapshot,
           vulnerabilityIds: [TEST_CVE_ID],
         },
         {
-          privacyFirewall: createFirewall(
-            {
-              incidentSummary: 'Sanitized incident summary.',
-              evidence: TEST_EVIDENCE,
-            },
-            observed
-          ),
-          consentHandler: () => true,
-          approveNvdQuery: () => false,
+          approveNvdQuery: () => {
+            approvalCalls += 1;
+            return false;
+          },
         }
       );
-      assert(!result.ok && result.status === 'blocked', 'Unapproved NVD lookup was not blocked.');
-      assert(result.code === 'threatIntel/approval-denied', 'NVD approval failure code changed.');
-      assert(observed.fetchCalls === undefined && observed.routeCalls === undefined, 'Unapproved query reached a network mock or AI router.');
+      assert(!result.ok && result.status === 'blocked', 'NVD enrichment was not blocked.');
+      assert(
+        result.code === 'investigation/nvd-enrichment-disabled' &&
+          observed.fetchCalls === undefined &&
+          approvalCalls === 0 &&
+          routeCalls === 0,
+        'Disabled NVD enrichment reached approval, fetch, or inference.'
+      );
     })
   );
 
@@ -586,13 +511,14 @@ export async function runInvestigationServiceDevTest() {
   );
 
   cases.push(
-    await runAsyncCase('confidential incident data never reaches cloud route or executor', async () => {
-      const observed = {};
+    await runAsyncCase('confidential incident data is rejected before cloud routing', async () => {
+      let routeCalls = 0;
+      let firewallCalls = 0;
       const service = createInvestigationService({
-        routeInference: createCloudRouter({
-          text: makeReport(),
-          observed,
-        }),
+        routeInference: async () => {
+          routeCalls += 1;
+          return routeSuccess(makeReport(), INFERENCE_SOURCES.IN_CLOUD, 'mock-cloud-model');
+        },
       });
       const result = await service.investigateIncident(
         {
@@ -607,32 +533,32 @@ export async function runInvestigationServiceDevTest() {
           },
         },
         {
-          privacyFirewall: createFirewall(
-            {
-              incidentSummary: 'Review a sanitized authentication event.',
-              evidence: [
-                { id: 'E-1', content: 'Repeated authentication failures.' },
-              ],
+          privacyFirewall: {
+            validateCloudPayload() {
+              firewallCalls += 1;
+              return {
+                allowed: true,
+                sanitizedPrompt: 'Sanitized synthetic incident.',
+              };
             },
-            observed
-          ),
-          consentHandler: (_payload, context) =>
-            context.sanitizedPrompt === observed.executorPrompt,
+          },
+          consentHandler: () => true,
         }
       );
-      assert(result.ok, 'Sanitized cloud investigation failed.');
       assert(
-        !JSON.stringify(observed.routePayload).includes('synthetic-secret') &&
-          !observed.executorPrompt.includes('synthetic-secret'),
-        'Confidential canary data reached a cloud-capable route or executor.'
+        !result.ok &&
+          result.status === 'invalid_request' &&
+          result.code === 'investigation/cloud-snapshot-only',
+        'Raw incident data was accepted for cloud processing.'
       );
       assert(
-        observed.firewallInputs[0].prompt.includes('synthetic-secret'),
-        'Test did not verify the local firewall received the raw canary.'
+        firewallCalls === 0 && routeCalls === 0,
+        'Confidential canary data reached firewall or cloud route callbacks.'
       );
     })
   );
 
+  await snapshotContext.dispose();
   const passed = cases.filter((test) => test.passed).length;
   const failed = cases.length - passed;
   return {

@@ -2,6 +2,7 @@ import { InferenceMode } from 'firebase/ai';
 import {
   createOnDeviceOnlyAI,
 } from './localAI';
+import { createSyntheticCloudSnapshot } from '../security/securityDevTestHelpers.js';
 import {
   detectHybridCapabilities,
   OPERATING_MODES,
@@ -72,6 +73,8 @@ export async function runHybridRouterDevTest(options = {}) {
   let restoreRuleEngine = () => {};
   let restoreConsent = () => {};
   let consentCalls = 0;
+  let verifiedSnapshot;
+  let disposeSnapshot = async () => {};
 
   const onlineDescriptor =
     typeof navigator === 'undefined'
@@ -80,17 +83,27 @@ export async function runHybridRouterDevTest(options = {}) {
   let networkMockInstalled = false;
 
   try {
+    const snapshotContext = await createSyntheticCloudSnapshot();
+    verifiedSnapshot = snapshotContext.snapshot;
+    disposeSnapshot = snapshotContext.dispose;
     restoreFirewall = registerPrivacyFirewall(DEV_SYNTHETIC_ONLY_FIREWALL);
     restoreRuleEngine = registerRuleEngine({
       analyze: async () => ({ summary: 'Synthetic deterministic rule result.' }),
     });
     restoreConsent = registerConsentHandler((payload, context) => {
       consentCalls += 1;
-      return (
+      const validConsentInput =
         Object.isFrozen(payload) &&
-        payload.prompt === SYNTHETIC_SANITIZED_PROMPT &&
-        context.sanitizedPrompt === SYNTHETIC_SANITIZED_PROMPT
-      );
+        typeof payload.prompt === 'string' &&
+        payload.prompt.length > 0 &&
+        typeof context.contentFingerprint === 'string';
+      if (!validConsentInput) {
+        return false;
+      }
+      return Object.freeze({
+        approved: true,
+        contentFingerprint: context.contentFingerprint,
+      });
     });
 
     if (typeof navigator !== 'undefined') {
@@ -131,23 +144,47 @@ export async function runHybridRouterDevTest(options = {}) {
     }
 
     const missingConsentRestore = registerConsentHandler(null);
-    let booleanConsentResult;
+    let missingConsentResult;
     try {
-      booleanConsentResult = await routeInference(
-        {
-          prompt: SYNTHETIC_SANITIZED_PROMPT,
-          sanitized: true,
-          userConsent: true,
-        },
+      missingConsentResult = await routeInference(
+        verifiedSnapshot,
         {
           mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
-          userConsent: true,
+          allowMockCloudExecutorForTests: true,
           hybridExecutor: blockedCloudExecutor,
         }
       );
     } finally {
       missingConsentRestore();
     }
+
+    const booleanConsentResult = await routeInference(verifiedSnapshot, {
+      mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+      allowMockCloudExecutorForTests: true,
+      consentHandler: () => true,
+      hybridExecutor: blockedCloudExecutor,
+    });
+
+    const deniedConsentResult = await routeInference(verifiedSnapshot, {
+      mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+      allowMockCloudExecutorForTests: true,
+      consentHandler: async (_payload, context) =>
+        Object.freeze({
+          approved: false,
+          contentFingerprint: context.contentFingerprint,
+        }),
+      hybridExecutor: blockedCloudExecutor,
+    });
+
+    const productionCloudGateResult = await routeInference(verifiedSnapshot, {
+      mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+      consentHandler: async (_payload, context) =>
+        Object.freeze({
+          approved: true,
+          contentFingerprint: context.contentFingerprint,
+        }),
+      hybridExecutor: blockedCloudExecutor,
+    });
 
     const rawPayloadResult = await routeInference(
       {
@@ -201,9 +238,10 @@ export async function runHybridRouterDevTest(options = {}) {
     });
 
     const sensitiveSystemInstructionResult = await routeInference(
-      { prompt: SYNTHETIC_SANITIZED_PROMPT, sanitized: true },
+      verifiedSnapshot,
       {
         mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+        allowMockCloudExecutorForTests: true,
         systemInstruction: 'password=synthetic-not-a-secret',
         hybridExecutor: blockedCloudExecutor,
       }
@@ -220,61 +258,59 @@ export async function runHybridRouterDevTest(options = {}) {
       {
         mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
         privacyFirewall: secretOutputFirewall,
+        allowMockCloudExecutorForTests: true,
         hybridExecutor: blockedCloudExecutor,
       }
     );
 
-    const changingPayload = {
-      prompt: SYNTHETIC_SANITIZED_PROMPT,
-      sanitized: true,
-    };
-    const changingPayloadFirewall = {
-      validateCloudPayload: async () => {
-        changingPayload.prompt = 'Modified after initial validation';
-        return {
-          allowed: true,
-          sanitizedPrompt: SYNTHETIC_SANITIZED_PROMPT,
-        };
-      },
-    };
-    const changedPayloadResult = await routeInference(changingPayload, {
+    const modifiedSnapshot = structuredClone(verifiedSnapshot);
+    modifiedSnapshot.payload.evidence_summary = 'Modified synthetic evidence.';
+    const changedPayloadResult = await routeInference(modifiedSnapshot, {
       mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
-      privacyFirewall: changingPayloadFirewall,
+      allowMockCloudExecutorForTests: true,
+      consentHandler: async (_payload, context) =>
+        Object.freeze({
+          approved: true,
+          contentFingerprint: context.contentFingerprint,
+        }),
       hybridExecutor: blockedCloudExecutor,
     });
 
-    const consentChangingPayload = {
-      prompt: SYNTHETIC_SANITIZED_PROMPT,
-      sanitized: true,
-    };
-    const changedDuringConsentResult = await routeInference(
-      consentChangingPayload,
-      {
-        mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
-        consentHandler: async () => {
-          consentChangingPayload.prompt = 'Modified during consent';
-          return true;
-        },
-        hybridExecutor: blockedCloudExecutor,
-      }
-    );
+    let consentSnapshotMutationSucceeded;
+    const changedDuringConsentResult = await routeInference(verifiedSnapshot, {
+      mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+      allowMockCloudExecutorForTests: true,
+      consentHandler: async (outboundSnapshot, context) => {
+        consentSnapshotMutationSucceeded = Reflect.set(
+          outboundSnapshot,
+          'prompt',
+          'Modified during consent',
+        );
+        return Object.freeze({
+          approved: true,
+          contentFingerprint: context.contentFingerprint,
+        });
+      },
+      hybridExecutor: mockedCloudExecutor,
+    });
 
     let observedSystemInstruction;
+    let observedGenerationTemperature;
     const mutableCloudOptions = {
       mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
-      systemInstruction: 'Synthetic, approved analysis instructions.',
-      privacyFirewall: {
-        validateCloudPayload: async () => {
-          mutableCloudOptions.systemInstruction =
-            'password=synthetic-not-a-secret';
-          return {
-            allowed: true,
-            sanitizedPrompt: SYNTHETIC_SANITIZED_PROMPT,
-          };
-        },
+      allowMockCloudExecutorForTests: true,
+      generationConfig: { temperature: 0.1 },
+      consentHandler: async (_outboundSnapshot, context) => {
+        mutableCloudOptions.generationConfig.temperature = 0.9;
+        return Object.freeze({
+          approved: true,
+          contentFingerprint: context.contentFingerprint,
+        });
       },
       hybridExecutor: async (_prompt, executionOptions) => {
         observedSystemInstruction = executionOptions.systemInstruction;
+        observedGenerationTemperature =
+          executionOptions.generationConfig.temperature;
         return {
           text: 'Mock response.',
           model: 'mock-model',
@@ -283,28 +319,67 @@ export async function runHybridRouterDevTest(options = {}) {
       },
     };
     const mutableCloudOptionsResult = await routeInference(
-      { prompt: SYNTHETIC_SANITIZED_PROMPT, sanitized: true },
+      verifiedSnapshot,
       mutableCloudOptions
     );
 
     const noReuseConsentResult = await routeInference(
-      { prompt: SYNTHETIC_SANITIZED_PROMPT, sanitized: true },
+      verifiedSnapshot,
       {
         mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+        allowMockCloudExecutorForTests: true,
         hybridExecutor: mockedCloudExecutor,
       }
     );
     const secondFreshConsentResult = await routeInference(
-      { prompt: SYNTHETIC_SANITIZED_PROMPT, sanitized: true },
+      verifiedSnapshot,
       {
         mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+        allowMockCloudExecutorForTests: true,
         hybridExecutor: mockedCloudExecutor,
       }
     );
 
+    let consumedReceipt;
+    const reusedReceiptConsent = async (_outboundSnapshot, context) => {
+      consumedReceipt ??= Object.freeze({
+        approved: true,
+        contentFingerprint: context.contentFingerprint,
+      });
+      return consumedReceipt;
+    };
+    const staleReceiptFirstResult = await routeInference(verifiedSnapshot, {
+      mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+      allowMockCloudExecutorForTests: true,
+      consentHandler: reusedReceiptConsent,
+      hybridExecutor: mockedCloudExecutor,
+    });
+    const mockInvocationsBeforeReceiptReplay = mockedCloudInvocationCount;
+    const staleReceiptReplayResult = await routeInference(verifiedSnapshot, {
+      mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+      allowMockCloudExecutorForTests: true,
+      consentHandler: reusedReceiptConsent,
+      hybridExecutor: mockedCloudExecutor,
+    });
+
     const essentialSecurityResult = await routeInference(
       { prompt: SYNTHETIC_SANITIZED_PROMPT, sanitized: true },
       { mode: OPERATING_MODES.ESSENTIAL_SECURITY }
+    );
+    const essentialSignal = new AbortController().signal;
+    let observedEssentialSignal;
+    const essentialSignalResult = await routeInference(
+      { prompt: SYNTHETIC_SANITIZED_PROMPT, sanitized: true },
+      {
+        mode: OPERATING_MODES.ESSENTIAL_SECURITY,
+        signal: essentialSignal,
+        ruleEngine: {
+          async analyze(_payload, context) {
+            observedEssentialSignal = context.signal;
+            return { summary: 'Synthetic deterministic result.' };
+          },
+        },
+      }
     );
 
     const missingAdapterError = (() => {
@@ -347,12 +422,25 @@ export async function runHybridRouterDevTest(options = {}) {
       assertTest(
         missingFirewallResult.code ===
           'hybridRouter/privacy-firewall-unavailable',
-        'cloud blocks without a privacy firewall'
+        'caller-authored payload requires a verified privacy snapshot'
       ),
       assertTest(
-        booleanConsentResult.code ===
+        missingConsentResult.code ===
           'hybridRouter/consent-handler-unavailable',
+        'cloud blocks without a fresh consent handler'
+      ),
+      assertTest(
+        booleanConsentResult.code === 'hybridRouter/invalid-consent-receipt',
         'boolean consent cannot authorize cloud inference'
+      ),
+      assertTest(
+        deniedConsentResult.code === 'hybridRouter/consent-denied',
+        'explicit denial blocks cloud inference'
+      ),
+      assertTest(
+        productionCloudGateResult.code ===
+          'hybridRouter/cloud-analysis-disabled',
+        'production cloud execution stays blocked without the test-only mock gate'
       ),
       assertTest(
         rawPayloadResult.code === 'hybridRouter/raw-data-prohibited',
@@ -374,38 +462,54 @@ export async function runHybridRouterDevTest(options = {}) {
       ),
       assertTest(
         sensitiveSystemInstructionResult.code ===
-          'hybridRouter/raw-data-prohibited',
-        'sensitive system instructions are rejected'
+          'hybridRouter/untrusted-system-instruction',
+        'caller-authored system instructions are rejected'
       ),
       assertTest(
         sensitiveFirewallOutputResult.code ===
-          'hybridRouter/sensitive-output-blocked',
-        'sensitive firewall output is rejected'
+          'hybridRouter/privacy-firewall-unavailable',
+        'a custom firewall cannot replace the verified privacy snapshot'
       ),
       assertTest(
-        changedPayloadResult.code === 'hybridRouter/payload-changed',
-        'mutation after validation is rejected'
+        changedPayloadResult.code ===
+          'hybridRouter/privacy-firewall-unavailable',
+        'a modified caller-authored snapshot is rejected'
       ),
       assertTest(
-        changedDuringConsentResult.code === 'hybridRouter/payload-changed',
-        'mutation during consent is rejected'
+        changedDuringConsentResult.ok &&
+          consentSnapshotMutationSucceeded === false,
+        'the outbound snapshot cannot be mutated during consent'
       ),
       assertTest(
         noReuseConsentResult.ok &&
           secondFreshConsentResult.ok &&
-          consentCalls === 3,
-        'consent handler is called for each exact payload'
+          consentCalls === 2,
+        'a fresh receipt authorizes each exact payload'
       ),
       assertTest(
         mutableCloudOptionsResult.ok &&
-          observedSystemInstruction ===
-            'Synthetic, approved analysis instructions.',
+          observedSystemInstruction === undefined &&
+          observedGenerationTemperature === 0.1 &&
+          mutableCloudOptions.generationConfig.temperature === 0.9,
         'cloud options remain the validated snapshot after caller mutation'
+      ),
+      assertTest(
+        staleReceiptFirstResult.ok &&
+          staleReceiptReplayResult.code ===
+            'hybridRouter/invalid-consent-receipt' &&
+          mockedCloudInvocationCount ===
+            mockInvocationsBeforeReceiptReplay,
+        'a consumed consent receipt cannot authorize another inference'
       ),
       assertTest(
         essentialSecurityResult.ok &&
           essentialSecurityResult.inferenceSource === 'rule_engine',
         'essential-security mode uses the rule engine'
+      ),
+      assertTest(
+        essentialSignalResult.ok &&
+          observedEssentialSignal === essentialSignal,
+        'essential-security mode forwards cancellation to the deterministic engine'
       ),
       assertTest(
         missingAdapterError?.code === 'localAI/local-only-unavailable',
@@ -420,7 +524,7 @@ export async function runHybridRouterDevTest(options = {}) {
         'blocked requests never reach cloud-capable executors'
       ),
       assertTest(
-        mockedCloudInvocationCount === 2,
+        mockedCloudInvocationCount === 4,
         'approved test requests reach only the mock executor'
       ),
     ];
@@ -468,6 +572,7 @@ export async function runHybridRouterDevTest(options = {}) {
     restoreConsent();
     restoreRuleEngine();
     restoreFirewall();
+    await disposeSnapshot();
   }
 }
 

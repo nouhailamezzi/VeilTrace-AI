@@ -162,13 +162,20 @@ export async function runThreatIntelligenceDevTest() {
     )
   );
 
-  const cachedResult = await service.lookupCve('CVE-2025-1234');
+  const cachedResult = await service.lookupCve('CVE-2025-1234', {
+    approveQuery: approval,
+  });
+  const unapprovedCacheResult = await expectError(
+    service.lookupCve('CVE-2025-1234'),
+    'threatIntel/approval-required'
+  );
   checks.push(
     assertTest(
       cachedResult.source === 'cache' &&
         cachedResult.cached === true &&
-        fetchCount === 1,
-      'cache hits are identified and do not send another request'
+        fetchCount === 1 &&
+        unapprovedCacheResult,
+      'cached results require fresh query approval and never refetch'
     )
   );
 
@@ -186,7 +193,9 @@ export async function runThreatIntelligenceDevTest() {
   });
   onlineForCache = false;
   const offlineCachedResult =
-    await offlineCacheService.lookupCve('CVE-2025-2468');
+    await offlineCacheService.lookupCve('CVE-2025-2468', {
+      approveQuery: approval,
+    });
   checks.push(
     assertTest(
       offlineCachedResult.source === 'cache' &&

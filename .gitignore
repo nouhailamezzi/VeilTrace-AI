@@ -42,6 +42,7 @@ privacy_mappings/
 node_modules
 dist
 dist-ssr
+/public/pyodide/
 
 # Python-generated files and local environments.
 __pycache__/

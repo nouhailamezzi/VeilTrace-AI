@@ -10,6 +10,10 @@ import { app } from './firebase';
 import { initAppCheck } from './appCheck';
 import { DEFAULT_CLOUD_MODEL, DEFAULT_TIMEOUT_MS } from './cloudAI';
 import {
+  buildCloudPayloadInvestigationPrompt,
+} from './prompts.js';
+import { isVerifiedCloudSnapshot } from '../security/securityEngine.js';
+import {
   DEFAULT_ON_DEVICE_CREATE_OPTIONS,
   detectLocalAIAvailability,
   generateLocalResponse,
@@ -29,6 +33,7 @@ export const INFERENCE_SOURCES = Object.freeze({
 });
 
 const HYBRID_AI_GLOBAL_KEY = Symbol.for('veiltrace.firebase.hybridAI');
+const CLOUD_EXECUTION_ENABLED = false;
 const RAW_OR_CONFIDENTIAL_CLASSIFICATIONS = new Set([
   'raw',
   'confidential',
@@ -40,6 +45,7 @@ const RAW_OR_CONFIDENTIAL_CLASSIFICATIONS = new Set([
 let registeredPrivacyFirewall = null;
 let registeredRuleEngine = null;
 let registeredConsentHandler = null;
+const consumedConsentReceipts = new WeakSet();
 
 function getNowMs() {
   return typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -358,39 +364,78 @@ function containsSensitiveFieldsOrText(value) {
  * Prevents raw/confidential logs, missing consent, or missing privacy firewall
  * from ever reaching `InferenceMode.PREFER_ON_DEVICE` or any cloud-capable path.
  *
- * @param {object} payload
+ * @param {object} snapshot
  * @param {object} options
  * @returns {Promise<{
  *   authorized: boolean,
  *   sanitizedPrompt?: string,
  *   cloudOptions?: object,
+ *   outboundSnapshot?: object,
  *   code?: string,
  *   reason?: string
  * }>}
  */
-async function authorizeCloudCapablePayload(
-  payload,
+async function authorizeCloudCapableSnapshot(
+  snapshot,
   options,
-  originalPayload,
-  originalFingerprint
+  originalFingerprint,
 ) {
-  const captured = capturePayload(payload);
-  if (!captured) {
+  const captured = capturePayload(snapshot);
+  const isTrustedSnapshot = isVerifiedCloudSnapshot(snapshot);
+  if (!captured || captured.fingerprint !== originalFingerprint) {
     return {
       authorized: false,
-      code: 'hybridRouter/invalid-payload',
-      reason: 'Payload must be plain, immutable-compatible JSON data.',
+      code: 'hybridRouter/payload-changed',
+      reason: 'The locally validated privacy snapshot was modified.',
     };
   }
 
-  const snapshot = freezeDeep(captured.value);
+  const dataToInspect = isTrustedSnapshot
+    ? captured.value.payload
+    : captured.value
   const classification =
-    typeof snapshot.classification === 'string'
-      ? snapshot.classification.trim().toLowerCase()
-      : '';
+    typeof captured.value?.classification === 'string'
+      ? captured.value.classification.trim().toLowerCase()
+      : ''
+  if (
+    captured.value?.containsRawConfidentialData === true ||
+    RAW_OR_CONFIDENTIAL_CLASSIFICATIONS.has(classification) ||
+    captured.value?.rawLogs != null ||
+    containsSensitiveFieldsOrText(dataToInspect)
+  ) {
+    return {
+      authorized: false,
+      code: 'hybridRouter/raw-data-prohibited',
+      reason:
+        'Raw logs, credentials, and confidential data are prohibited from cloud-capable paths.',
+    }
+  }
+
+  if (!isTrustedSnapshot) {
+    return {
+      authorized: false,
+      code: 'hybridRouter/privacy-firewall-unavailable',
+      reason:
+        'A cloud snapshot produced by the local Python privacy engine is required.',
+    }
+  }
+
+  if (
+    snapshot.contract !== 'cloud-payload-v1' ||
+    !Object.isFrozen(snapshot) ||
+    !Object.isFrozen(snapshot.payload) ||
+    !Object.isFrozen(snapshot.localEvidenceReferences) ||
+    !Object.isFrozen(snapshot.privacyStatistics)
+  ) {
+    return {
+      authorized: false,
+      code: 'hybridRouter/invalid-snapshot',
+      reason: 'The local privacy snapshot is not immutable or correctly scoped.',
+    };
+  }
+
   const cloudConfig = capturePayload({
     model: options.model ?? null,
-    systemInstruction: options.systemInstruction ?? null,
     generationConfig: options.generationConfig ?? null,
   });
 
@@ -403,10 +448,7 @@ async function authorizeCloudCapablePayload(
   }
 
   if (
-    snapshot.containsRawConfidentialData === true ||
-    RAW_OR_CONFIDENTIAL_CLASSIFICATIONS.has(classification) ||
-    snapshot.rawLogs != null ||
-    containsSensitiveFieldsOrText(snapshot) ||
+    containsSensitiveFieldsOrText(snapshot.payload) ||
     containsSensitiveFieldsOrText(cloudConfig.value)
   ) {
     return {
@@ -415,55 +457,22 @@ async function authorizeCloudCapablePayload(
       reason: 'Raw or confidential data is strictly prohibited from cloud-capable paths.',
     };
   }
-
-  if (snapshot.sanitized !== true) {
+  if (typeof options.systemInstruction === 'string' && options.systemInstruction.trim()) {
     return {
       authorized: false,
-      code: 'hybridRouter/unsanitized-payload',
-      reason: 'Payload must be explicitly sanitized before cloud-capable routing.',
+      code: 'hybridRouter/untrusted-system-instruction',
+      reason: 'Cloud instructions must be fixed by the router, not supplied by callers.',
     };
   }
 
-  const firewall = getActivePrivacyFirewall(options.privacyFirewall);
-  if (!firewall) {
-    return {
-      authorized: false,
-      code: 'hybridRouter/privacy-firewall-unavailable',
-      reason:
-        'Security engine privacy firewall is not available; cloud routing is blocked by default.',
-    };
-  }
-
-  const validateFn =
-    typeof firewall.validateCloudPayload === 'function'
-      ? firewall.validateCloudPayload.bind(firewall)
-      : firewall.validate.bind(firewall);
-
-  let firewallResult;
+  let sanitizedPrompt;
   try {
-    firewallResult = await validateFn(snapshot);
-  } catch (error) {
+    sanitizedPrompt = buildCloudPayloadInvestigationPrompt(snapshot.payload);
+  } catch {
     return {
       authorized: false,
-      code: 'hybridRouter/privacy-firewall-failed',
-      reason:
-        typeof error?.message === 'string'
-          ? error.message
-          : 'Privacy firewall validation failed.',
-    };
-  }
-  const sanitizedPrompt =
-    typeof firewallResult?.sanitizedPrompt === 'string'
-      ? firewallResult.sanitizedPrompt.trim()
-      : '';
-
-  if (firewallResult?.allowed !== true || sanitizedPrompt.length === 0) {
-    return {
-      authorized: false,
-      code: firewallResult?.code || 'hybridRouter/privacy-firewall-rejected',
-      reason:
-        firewallResult?.reason ||
-        'Privacy firewall rejected payload for cloud-capable inference.',
+      code: 'hybridRouter/privacy-validation-failed',
+      reason: 'The locally generated cloud payload failed strict validation.',
     };
   }
 
@@ -471,16 +480,25 @@ async function authorizeCloudCapablePayload(
     return {
       authorized: false,
       code: 'hybridRouter/sensitive-output-blocked',
-      reason: 'Privacy firewall output contains data marked as sensitive.',
+      reason: 'The generated cloud prompt contains recognizable sensitive data.',
     };
   }
 
-  const currentPayload = capturePayload(originalPayload);
-  if (!currentPayload || currentPayload.fingerprint !== originalFingerprint) {
+  const outboundSnapshot = freezeDeep({
+    prompt: sanitizedPrompt,
+    model:
+      typeof cloudConfig.value.model === 'string' &&
+      cloudConfig.value.model.trim()
+        ? cloudConfig.value.model.trim()
+        : DEFAULT_CLOUD_MODEL,
+    generationConfig: cloudConfig.value.generationConfig,
+  });
+  const outbound = capturePayload(outboundSnapshot);
+  if (!outbound) {
     return {
       authorized: false,
-      code: 'hybridRouter/payload-changed',
-      reason: 'Payload changed while privacy validation was in progress.',
+      code: 'hybridRouter/invalid-outbound-content',
+      reason: 'Final cloud content could not be captured safely.',
     };
   }
 
@@ -496,11 +514,10 @@ async function authorizeCloudCapablePayload(
     };
   }
 
-  let consentGranted;
+  let receipt;
   try {
-    consentGranted = await consentHandler(snapshot, {
-      sanitizedPrompt,
-      payloadFingerprint: captured.fingerprint,
+    receipt = await consentHandler(outboundSnapshot, {
+      contentFingerprint: outbound.fingerprint,
     });
   } catch (error) {
     return {
@@ -513,26 +530,63 @@ async function authorizeCloudCapablePayload(
     };
   }
 
-  const consentedPayload = capturePayload(originalPayload);
-  if (!consentedPayload || consentedPayload.fingerprint !== originalFingerprint) {
+  const receiptSnapshot = capturePayload(receipt);
+  if (
+    !receiptSnapshot ||
+    Object.keys(receiptSnapshot.value).sort().join(',') !==
+      'approved,contentFingerprint' ||
+    !Object.isFrozen(receipt) ||
+    consumedConsentReceipts.has(receipt)
+  ) {
+    return {
+      authorized: false,
+      code: 'hybridRouter/invalid-consent-receipt',
+      reason: 'Consent must be a fresh, immutable, single-use approval receipt.',
+    };
+  }
+  consumedConsentReceipts.add(receipt);
+  if (
+    receiptSnapshot.value.approved !== true ||
+    receiptSnapshot.value.contentFingerprint !== outbound.fingerprint
+  ) {
+    return {
+      authorized: false,
+      code:
+        receiptSnapshot.value.approved === false
+          ? 'hybridRouter/consent-denied'
+          : 'hybridRouter/consent-content-mismatch',
+      reason: 'Consent was not granted for this exact final outbound content.',
+    };
+  }
+
+  const finalSnapshot = capturePayload(snapshot);
+  const finalPrompt = buildCloudPayloadInvestigationPrompt(snapshot.payload);
+  const finalOutbound = capturePayload({
+    prompt: finalPrompt,
+    model: outboundSnapshot.model,
+    generationConfig: outboundSnapshot.generationConfig,
+  });
+  if (
+    !finalSnapshot ||
+    finalSnapshot.fingerprint !== originalFingerprint ||
+    !finalOutbound ||
+    finalOutbound.fingerprint !== outbound.fingerprint
+  ) {
     return {
       authorized: false,
       code: 'hybridRouter/payload-changed',
-      reason: 'Payload changed while explicit consent was being confirmed.',
-    };
-  }
-  if (consentGranted !== true) {
-    return {
-      authorized: false,
-      code: 'hybridRouter/consent-denied',
-      reason: 'Explicit consent was not granted for this validated payload.',
+      reason: 'Final outbound content changed after consent.',
     };
   }
 
   return {
     authorized: true,
     sanitizedPrompt,
-    cloudOptions: freezeDeep(cloudConfig.value),
+    cloudOptions: freezeDeep({
+      model: outboundSnapshot.model,
+      generationConfig: outboundSnapshot.generationConfig,
+    }),
+    outboundSnapshot,
   };
 }
 
@@ -656,6 +710,7 @@ async function runRuleBasedFallback(
     const analysis = await ruleEngine.analyze(payload, {
       selectedMode,
       fallbackReason,
+      ...(options.signal ? { signal: options.signal } : {}),
     });
 
     return {
@@ -718,6 +773,7 @@ async function runRuleBasedFallback(
  *   timeoutMs?: number,
  *   signal?: AbortSignal,
  *   onDownloadProgress?: (progress: number) => void,
+ *   initializeIfDownloadable?: boolean,
  *   hybridExecutor?: Function
  * }} [options]
  */
@@ -754,19 +810,21 @@ export async function routeInference(payload, options = {}) {
     };
   }
   const requestPayload = initialPayload.value;
-  const baseCheck = validateBasePayload(requestPayload);
-  if (!baseCheck.valid) {
-    return {
-      ok: false,
-      status: 'rejected',
-      selectedMode,
-      inferenceSource: INFERENCE_SOURCES.NONE,
-      durationMs: Math.round(getNowMs() - startedAt),
-      fallbackReason: baseCheck.code,
-      code: baseCheck.code,
-      message: baseCheck.reason,
-      text: null,
-    };
+  if (selectedMode !== OPERATING_MODES.CLOUD_ASSISTED_AI) {
+    const baseCheck = validateBasePayload(requestPayload);
+    if (!baseCheck.valid) {
+      return {
+        ok: false,
+        status: 'rejected',
+        selectedMode,
+        inferenceSource: INFERENCE_SOURCES.NONE,
+        durationMs: Math.round(getNowMs() - startedAt),
+        fallbackReason: baseCheck.code,
+        code: baseCheck.code,
+        message: baseCheck.reason,
+        text: null,
+      };
+    }
   }
 
   if (selectedMode === OPERATING_MODES.ESSENTIAL_SECURITY) {
@@ -784,6 +842,7 @@ export async function routeInference(payload, options = {}) {
       const localResult = await generateLocalResponse(requestPayload.prompt, {
         onDownloadProgress: options.onDownloadProgress,
         onDeviceParams: options.onDeviceParams,
+        initializeIfDownloadable: options.initializeIfDownloadable,
         signal: options.signal,
       });
 
@@ -792,7 +851,7 @@ export async function routeInference(payload, options = {}) {
         status: 'success',
         selectedMode,
         inferenceSource: localResult.inferenceSource,
-        model: 'gemini-nano',
+        model: localResult.model ?? null,
         durationMs: Math.round(getNowMs() - startedAt),
         fallbackReason: null,
         text: localResult.text,
@@ -832,10 +891,9 @@ export async function routeInference(payload, options = {}) {
 
   // CLOUD_ASSISTED_AI: Enforce strict privacy gates BEFORE touching any
   // cloud-capable SDK path (accounting for @firebase/ai chromeAdapter fallback).
-  const authResult = await authorizeCloudCapablePayload(
-    requestPayload,
-    options,
+  const authResult = await authorizeCloudCapableSnapshot(
     payload,
+    options,
     initialPayload.fingerprint
   );
   if (!authResult.authorized) {
@@ -848,6 +906,25 @@ export async function routeInference(payload, options = {}) {
       fallbackReason: authResult.code,
       code: authResult.code,
       message: authResult.reason,
+      text: null,
+    };
+  }
+
+  const developmentMockExecutorEnabled =
+    import.meta.env.DEV &&
+    options.allowMockCloudExecutorForTests === true &&
+    typeof options.hybridExecutor === 'function';
+  if (!CLOUD_EXECUTION_ENABLED && !developmentMockExecutorEnabled) {
+    return {
+      ok: false,
+      status: 'blocked',
+      selectedMode,
+      inferenceSource: INFERENCE_SOURCES.NONE,
+      durationMs: Math.round(getNowMs() - startedAt),
+      fallbackReason: 'hybridRouter/cloud-analysis-disabled',
+      code: 'hybridRouter/cloud-analysis-disabled',
+      message:
+        'Cloud inference remains disabled in this build; consent never enables transport.',
       text: null,
     };
   }
@@ -871,7 +948,7 @@ export async function routeInference(payload, options = {}) {
           status: 'fallback',
           selectedMode,
           inferenceSource: offlineLocal.inferenceSource,
-          model: 'gemini-nano',
+          model: offlineLocal.model ?? null,
           durationMs: Math.round(getNowMs() - startedAt),
           fallbackReason: 'offline-local-only',
           text: offlineLocal.text,
