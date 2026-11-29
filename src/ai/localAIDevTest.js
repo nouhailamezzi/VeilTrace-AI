@@ -1,3 +1,5 @@
+import { investigateIncident, OPERATING_MODES } from './investigationService.js';
+import { INVESTIGATION_REPORT_RESPONSE_SCHEMA } from './prompts.js';
 import {
   detectLocalAIAvailability,
   generateLocalResponse,
@@ -144,7 +146,8 @@ export async function runLocalAINetworkIsolationTest() {
   const descriptor = Object.getOwnPropertyDescriptor(window, 'LanguageModel');
   const appCheckKey = Symbol.for('veiltrace.firebase.appCheck');
   const existingAppCheck = window[appCheckKey];
-  const fixtureResponse = 'Simulated Prompt API response.';
+  let fixtureResponse = 'Simulated Prompt API response.';
+  let observedConstraint;
   let availability = 'available';
   let promptCalls = 0;
 
@@ -153,7 +156,8 @@ export async function runLocalAINetworkIsolationTest() {
     value: {
       availability: async () => availability,
       create: async () => ({
-        prompt: async () => {
+        prompt: async (_messages, options) => {
+          observedConstraint = options.responseConstraint;
           promptCalls += 1;
           return fixtureResponse;
         },
@@ -173,6 +177,59 @@ export async function runLocalAINetworkIsolationTest() {
       passed: window[appCheckKey] === existingAppCheck,
     });
 
+    const request = {
+      mode: OPERATING_MODES.PRIVATE_AI,
+      incident: {
+        incidentSummary: 'Synthetic repeated failed logins.',
+        evidence: [{ id: 'E-1', content: 'Synthetic failed login.' }],
+      },
+    };
+    const validReport = {
+      incidentSummary: 'A login failed.',
+      riskAssessment: { level: 'low', rationale: 'One failure.', evidenceReferences: ['E-1'] },
+      observedFacts: [{ statement: 'One login failed.', evidenceReferences: ['E-1'] }],
+      possibleExplanations: [],
+      evidenceReferences: ['E-1'],
+      relevantVulnerabilities: [],
+      recommendedDefensiveActions: [],
+      limitationsAndUncertainty: ['No other evidence supplied.'],
+    };
+    fixtureResponse = JSON.stringify(validReport);
+    const structured = await investigateIncident(request);
+    checks.push({
+      name: 'Private Investigator forwards the full response constraint through the installed Firebase SDK',
+      passed: observedConstraint === INVESTIGATION_REPORT_RESPONSE_SCHEMA &&
+        observedConstraint.required.length === 8 && structured.ok &&
+        structured.inferenceSource === 'on_device' &&
+        structured.report?.evidenceReferences[0] === 'E-1',
+    });
+
+    const missingField = { ...validReport };
+    delete missingField.limitationsAndUncertainty;
+    for (const [name, response] of [
+      ['malformed JSON', '{invalid'],
+      ['missing field', JSON.stringify(missingField)],
+      ['invalid field type', JSON.stringify({ ...validReport, incidentSummary: 42 })],
+      ['fabricated evidence ID', JSON.stringify({ ...validReport, evidenceReferences: ['E-999'] })],
+      ['unsupported CVE', JSON.stringify({
+        ...validReport,
+        relevantVulnerabilities: [{
+          cveId: 'CVE-2024-12345',
+          relevance: 'Synthetic unapproved association.',
+          evidenceReferences: ['E-1'],
+        }],
+      })],
+    ]) {
+      fixtureResponse = response;
+      const rejected = await investigateIncident(request);
+      checks.push({
+        name: `Private response rejects ${name}`,
+        passed: rejected.status === 'invalid_response' && !rejected.report &&
+          rejected.inferenceSource === 'on_device' && window[appCheckKey] === existingAppCheck,
+      });
+    }
+    const callsBeforeUnavailable = promptCalls;
+
     availability = 'unavailable';
     let code;
     try {
@@ -182,7 +239,7 @@ export async function runLocalAINetworkIsolationTest() {
     }
     checks.push({
       name: 'Unavailable on-device capability blocks inference and App Check',
-      passed: code === 'localAI/unavailable' && promptCalls === 1 &&
+      passed: code === 'localAI/unavailable' && promptCalls === callsBeforeUnavailable &&
         window[appCheckKey] === existingAppCheck,
     });
     return { ok: checks.every((check) => check.passed), checks };
