@@ -6,6 +6,7 @@ import {
 import {
   buildPrivateInvestigationPrompt,
   CLOUD_SUMMARY_EVIDENCE_ID,
+  INVESTIGATION_REPORT_RESPONSE_SCHEMA,
   parseInvestigationReport,
   PromptValidationError,
 } from './prompts.js';
@@ -487,7 +488,16 @@ export function createInvestigationService(dependencies = {}) {
         route,
         mode,
         payload: { ...incident, prompt },
-        routeOptions: makeRouteOptions(mode, normalizedOptions),
+        routeOptions: makeRouteOptions(mode, {
+          ...normalizedOptions,
+          onDeviceParams: {
+            ...normalizedOptions.onDeviceParams,
+            promptOptions: {
+              ...normalizedOptions.onDeviceParams?.promptOptions,
+              responseConstraint: INVESTIGATION_REPORT_RESPONSE_SCHEMA,
+            },
+          },
+        }),
         evidenceIds,
         approvedNvdIntelligence: [],
         vulnerabilityIntelligence: [],
