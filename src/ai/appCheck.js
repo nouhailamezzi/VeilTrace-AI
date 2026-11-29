@@ -26,7 +26,7 @@ function configureDevelopmentDebugMode() {
 
 /**
  * Initializes Firebase App Check once for the Firebase app using
- * Fraud Defense (reCAPTCHA Enterprise) with automatic token refresh.
+ * Fraud Defense (reCAPTCHA Enterprise) for on-demand token requests.
  * Idempotent across repeated calls and Vite HMR reloads.
  *
  * @returns {import('firebase/app-check').AppCheck | null}
@@ -52,12 +52,9 @@ export function initAppCheck() {
 
   const instance = initializeAppCheck(app, {
     provider: new ReCaptchaEnterpriseProvider(siteKey),
-    isTokenAutoRefreshEnabled: true,
+    isTokenAutoRefreshEnabled: false,
   });
 
   globalThis[APP_CHECK_GLOBAL_KEY] = instance;
   return instance;
 }
-
-export const appCheck = initAppCheck();
-export default appCheck;

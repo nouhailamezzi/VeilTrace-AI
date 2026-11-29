@@ -8,8 +8,9 @@ parsers, detector, and privacy engine. The repository also contains a React/
 Vite application and a pinned Pyodide adapter that runs those Python modules
 inside a local Web Worker. The React Import Logs route now calls that adapter
 through shared in-memory investigation state and updates the Overview from its
-actual results. The runtime adapter makes no cloud calls; local cloud-payload
-previews remain blocked from external analysis.
+actual results. The Python adapter runs locally. The Privacy Firewall prepares
+and reviews the cloud payload on the device. AI Investigator owns cloud consent
+and dispatch.
 
 Regenerate and validate the files from the repository root:
 
@@ -37,7 +38,7 @@ files intended for public distribution.
 | `demo/dashboard-summary.json` | Counts for a simple overview. It contains no ground-truth labels. |
 | `demo/annotations.json` | Separate synthetic scenario labels keyed by event ID. Test/evaluation sidecar only; do not pass it to the detector or use it as a user-facing security verdict. |
 | `demo/validation-report.json` | Export-time checks and counts. |
-| `tests/fixtures/integration-v1.json` | Versioned golden inputs and expected parser, detection, privacy, and cloud-validation results for future cross-runtime tests. |
+| `tests/fixtures/integration-v1.json` | Versioned golden inputs and expected parser, detection, privacy, and cloud-validation results for native Python and browser-worker parity tests. |
 
 Events share the normalized top-level fields `event_id`, `source`,
 `timestamp`, `event_type`, `username`, `source_ip`, `status`, `message`, and
@@ -149,8 +150,9 @@ investigation releases the adapter context and shared event/alert state.
 The Overview uses the shared result for event and alert counts, unmatched and
 malformed record counts, processing duration, severity distribution, source
 timestamps, and recent deterministic findings. It does not report sensitive
-field counts because this analysis path does not calculate them. It identifies
-Private AI as not invoked and external Cloud AI as blocked.
+field counts because this analysis path does not calculate them. The dashboard
+shows local detection state. AI Investigator shows the selected mode and actual
+inference provenance.
 
 The Incidents route uses those same in-memory alert-v1 and event-v1 records.
 It supports alert search, severity filtering, sorting, and selection, then
@@ -166,11 +168,13 @@ path only after the local model is reported ready; downloading is a separate
 user action and there is no cloud fallback. Essential Security passes only the
 selected normalized evidence events to the deterministic Python rule engine
 and labels its results as non-AI. Cloud-assisted analysis obtains a fresh,
-Python-validated cloud-payload-v1 snapshot and invokes the reusable consent
-dialog, but production inference remains disabled by the router. A report is
-displayed only after the existing report parser validates its schema and
-evidence references. NVD queries are not initiated by the Investigator and
-remain subject to separate approval.
+Python-validated cloud-payload-v1 snapshot and obtains fresh approval for the
+exact immutable request in AI Investigator. Production uses Firebase AI Logic
+PREFER_ON_DEVICE with gemini-3.5-flash-lite as the cloud fallback and on-demand
+limited-use App Check tokens. The application displays an AI report after local
+schema and evidence validation. Failed or invalid inference can produce a
+local Python report labeled Not AI-generated. NVD queries are a separate Threat
+Intelligence workflow with their own approval.
 
 The existing files under `demo/` remain precomputed documentation/evaluation
 examples; they are not used to populate the live dashboard.
@@ -195,8 +199,9 @@ anonymous. The demo pseudonym context is fixed only for reproducibility.
 ## Consent and Gemini Cloud boundary
 
 `demo/cloud-payload-examples.json` is display/test data. **It is not
-authorization to call Gemini or any other cloud service.** Any future request
-requires an explicit user action and consent for that particular analysis.
+authorization to call Gemini or any other cloud service.** Each cloud-capable
+investigation requires fresh, single-use consent in AI Investigator. Confirming
+a Privacy Firewall review only records that local review.
 The only permissible request body is a newly built and validated payload
 conforming to `contracts/cloud-payload-v1.json`:
 
@@ -210,8 +215,9 @@ Never submit raw events, raw messages, complete alerts, alert/evidence IDs,
 timestamps, metadata, credentials, annotations, or pseudonym maps. Do not put
 raw logs into a chat history, Firestore, analytics, crash reporting, or remote
 debug logs. If consent is absent, sanitization fails, validation rejects, or a
-cloud request fails, stop and show a local error. **Do not retry through an
-automatic cloud fallback with raw logs or an unrestricted object.**
+cloud request fails, show the corresponding blocked, cancelled, or fallback
+outcome. The deterministic fallback runs locally when available. **Do not retry
+through an automatic cloud fallback with raw logs or an unrestricted object.**
 
 The Python `authorized=True` parameter is a fail-closed API guard, not a
 replacement for frontend consent. No Firebase/Gemini transport or fallback
@@ -233,15 +239,15 @@ behind their existing Hybrid Router controls.
   dedicated Worker.
 
 Keep raw-file processing local. Dynamic browser parity is covered with
-synthetic fixtures; production cloud authorization remains disabled pending
-separate approval and remediation of the outstanding cloud findings.
+synthetic fixtures. The hosted synthetic verification exercised the explicitly
+approved Flash-Lite cloud path and validated the structured report and local
+exports. Genuine on-device inference remains unverified.
 
 ## Golden fixture use
 
 The fixture bundle contains raw fictional parser lines with Python parser
 outputs, label-free detector inputs with expected alerts, a privacy input and
-sanitized output, and accepted/rejected cloud payload decisions. Future
-JavaScript tests should compare parsed fields, rule/category/severity,
-evidence IDs, sanitization results under the fixed test context, and payload
-accept/reject decisions. Keep annotation labels separate from these
-detector-input objects.
+sanitized output, and accepted/rejected cloud payload decisions. The native
+Python suite and browser-worker parity checks use the golden fixture to verify
+parser, detector, privacy, and payload validation behavior. Annotation labels
+stay separate from detector inputs.

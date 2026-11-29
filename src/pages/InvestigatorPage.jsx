@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom'
 import {
   useCallback,
   useEffect,
@@ -26,6 +27,7 @@ import {
   INFERENCE_SOURCES,
   OPERATING_MODES,
 } from '../ai/investigationService.js'
+import { CLOUD_EXECUTION_ENABLED } from '../ai/hybridRouter.js'
 import {
   detectLocalAIAvailability,
   initializeLocalModel,
@@ -36,9 +38,9 @@ import {
 } from '../security/securityEngine.js'
 import { buildEvidenceTimeline } from './incidentModel'
 
-const DESTINATION = 'Google Gemini through Firebase AI Logic (disabled in this build)'
+const DESTINATION = 'Google Gemini through Firebase AI Logic (PREFER_ON_DEVICE)'
 const PURPOSE =
-  'Potential cloud-assisted analysis of this incident using only the minimized, validated cloud-payload-v1 content.'
+  'Hybrid analysis of this incident using only the minimized, validated cloud-payload-v1 content.'
 const EMPTY_EVENTS = Object.freeze([])
 const MODE_OPTIONS = [
   {
@@ -52,7 +54,7 @@ const MODE_OPTIONS = [
     id: OPERATING_MODES.CLOUD_ASSISTED_AI,
     title: 'Cloud-assisted AI',
     description:
-      'Review the Python-validated minimized snapshot and explicitly approve its exact content. Production execution remains blocked.',
+      'Review the Python-validated minimized snapshot and explicitly approve its exact content before Firebase PREFER_ON_DEVICE execution.',
     icon: Cloud,
   },
   {
@@ -165,6 +167,20 @@ function InferenceMetadata({ result }) {
         <dt>Fallback reason</dt>
         <dd>{formatValue(result.fallbackReason)}</dd>
       </div>
+      {result.attemptedInferenceSource && (
+        <div>
+          <dt>Attempted inference source</dt>
+          <dd>{result.attemptedInferenceSource === INFERENCE_SOURCES.IN_CLOUD
+            ? 'Cloud AI'
+            : 'On-device AI'}</dd>
+        </div>
+      )}
+      {result.attemptedModel && (
+        <div>
+          <dt>Attempted model</dt>
+          <dd>{result.attemptedModel}</dd>
+        </div>
+      )}
     </dl>
   )
 }
@@ -182,7 +198,7 @@ function InvestigationReport({ result }) {
   if (result.inferenceSource === INFERENCE_SOURCES.RULE_ENGINE) {
     const findings = result.ruleAnalysis?.findings ?? result.ruleAnalysis?.alerts ?? []
     return (
-      <section className="panel investigator-result" aria-labelledby="investigator-result-title">
+      <section className="panel investigator-result" data-investigation-outcome={result.status === 'fallback' ? 'fallback' : 'deterministic'} aria-labelledby="investigator-result-title">
         <div className="panel-heading">
           <div>
             <p className="section-eyebrow">DETERMINISTIC RESULT</p>
@@ -223,7 +239,7 @@ function InvestigationReport({ result }) {
 
   const report = result.report
   return (
-    <section className="panel investigator-result" aria-labelledby="investigator-result-title">
+    <section className="panel investigator-result" data-investigation-outcome="validated-ai" aria-labelledby="investigator-result-title">
       <div className="panel-heading">
         <div>
           <p className="section-eyebrow">VALIDATED AI REPORT</p>
@@ -262,7 +278,13 @@ function InvestigationReport({ result }) {
           <ul className="investigator-report-list">
             {report.relevantVulnerabilities.map((vulnerability) => (
               <li key={vulnerability.cveId}>
-                <strong>{vulnerability.cveId}</strong>
+                <Link
+                  className="intel-report-link"
+                  to="/threat-intelligence"
+                  state={{ cveId: vulnerability.cveId }}
+                >
+                  {vulnerability.cveId}
+                </Link>
                 <span>{vulnerability.relevance}</span>
                 <EvidenceReferences references={vulnerability.evidenceReferences} />
               </li>
@@ -318,7 +340,7 @@ function InvestigationOutcome({ result }) {
       return <InvestigationReport result={result} />
     }
     return (
-      <div className="investigator-message investigator-message-warning" role="status">
+      <div className="investigator-message investigator-message-warning" data-investigation-outcome="error" role="status">
         <TriangleAlert size={18} aria-hidden="true" />
         <div>
           <strong>Inference completed without a validated report</strong>
@@ -351,6 +373,9 @@ function InvestigationOutcome({ result }) {
           ? 'investigator-message-warning'
           : 'investigator-message-error'
       }`}
+      data-investigation-outcome={
+        result.status === 'rejected' ? 'blocked' : result.status
+      }
       role="alert"
     >
       <CircleAlert size={18} aria-hidden="true" />
@@ -438,6 +463,7 @@ function InvestigatorPage({
     selectedIncidentId,
     selectIncident,
     previewCloudPayloadLocally,
+    saveCompletedReport,
     statistics,
   } = useInvestigation()
   const [mode, setMode] = useState(OPERATING_MODES.PRIVATE_AI)
@@ -520,6 +546,7 @@ function InvestigatorPage({
       Object.freeze({
         approved,
         contentFingerprint: pending.contentFingerprint,
+        consentChallenge: pending.consentChallenge,
       }),
     )
   }, [])
@@ -686,6 +713,17 @@ function InvestigatorPage({
       let request
       const options = { signal: controller.signal }
 
+      const localEvents = timeline.map(({ event }) => event)
+      const localFallbackRuleEngine =
+        localEvents.length > 0
+          ? {
+              analyze: (_payload, context = {}) =>
+                securityEngine
+                  .createRuleEngine()
+                  .analyze({ events: localEvents }, context),
+            }
+          : null
+
       if (mode === OPERATING_MODES.PRIVATE_AI) {
         request = {
           mode,
@@ -704,11 +742,14 @@ function InvestigatorPage({
           incident: {
             incidentSummary,
             evidence: [],
-            events: timeline.map(({ event }) => event),
+            events: localEvents,
           },
         }
         options.ruleEngine = securityEngine.createRuleEngine()
       } else {
+        if (localFallbackRuleEngine) {
+          options.ruleEngine = localFallbackRuleEngine
+        }
         const preview = await previewCloudPayloadLocally(selectedIncident.alert_id)
         if (
           requestSequence.current !== attempt ||
@@ -771,7 +812,10 @@ function InvestigatorPage({
           snapshot,
         }
         request = { mode, cloudSnapshot: snapshot }
-        options.consentHandler = (outboundSnapshot, { contentFingerprint }) =>
+        options.consentHandler = (
+          outboundSnapshot,
+          { contentFingerprint, consentChallenge },
+        ) =>
           new Promise((resolve) => {
             const current = cloudSnapshotContext.current
             if (
@@ -781,12 +825,14 @@ function InvestigatorPage({
               current.snapshot !== snapshot ||
               selectionContext.current?.key !== requestKey ||
               !Object.isFrozen(outboundSnapshot) ||
-              typeof contentFingerprint !== 'string'
+              typeof contentFingerprint !== 'string' ||
+              typeof consentChallenge !== 'string'
             ) {
               resolve(
                 Object.freeze({
                   approved: false,
                   contentFingerprint,
+                  consentChallenge,
                 }),
               )
               return
@@ -794,6 +840,7 @@ function InvestigatorPage({
             pendingConsent.current = {
               resolve,
               contentFingerprint,
+              consentChallenge,
               key: requestKey,
               attempt,
               snapshot,
@@ -834,6 +881,12 @@ function InvestigatorPage({
         })
         return
       }
+      saveCompletedReport({
+        datasetId: activeInvestigationId,
+        incidentId: selectedIncident.alert_id,
+        signal: controller.signal,
+        result,
+      })
       setRunState({
         key: requestKey,
         status: result?.status ?? 'error',
@@ -942,7 +995,9 @@ function InvestigatorPage({
         </div>
         <span className="firewall-blocked-badge">
           <LockKeyhole size={15} aria-hidden="true" />
-          Production cloud inference disabled
+          {CLOUD_EXECUTION_ENABLED
+            ? 'Hybrid cloud consent-gated'
+            : 'Production cloud execution disabled'}
         </span>
       </section>
 
@@ -951,9 +1006,10 @@ function InvestigatorPage({
         <p>
           Private AI is pinned to on-device inference and will not fall back to
           cloud. Essential Security runs deterministic Python rules and is not
-          AI-generated. Cloud-assisted analysis requires fresh approval of the
-          exact validated snapshot; this build blocks its execution. NVD
-          approval is separate.
+          AI-generated. Cloud-assisted analysis uses Firebase PREFER_ON_DEVICE
+          only after fresh approval of the exact validated snapshot; cancelling
+          after dispatch cannot retract data already transmitted. NVD approval
+          is separate.
         </p>
       </div>
 
@@ -1118,7 +1174,7 @@ function InvestigatorPage({
           <h3>{MODE_OPTIONS.find((option) => option.id === mode)?.title}</h3>
           <p>
             {mode === OPERATING_MODES.CLOUD_ASSISTED_AI
-              ? 'The local Python engine will validate a minimized snapshot first. The consent dialog shows the exact final content; approval still cannot enable cloud execution.'
+              ? 'The local Python engine will validate a minimized snapshot first. The consent dialog shows the exact final content before Firebase PREFER_ON_DEVICE execution.'
               : mode === OPERATING_MODES.ESSENTIAL_SECURITY
                 ? 'Only the selected incident’s normalized evidence events are passed to the deterministic Python rules.'
                 : 'Only the selected incident and its evidence are passed to the on-device-only route.'}

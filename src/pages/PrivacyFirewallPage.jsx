@@ -1,7 +1,5 @@
 import {
-  useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -15,14 +13,12 @@ import {
   TriangleAlert,
 } from 'lucide-react'
 import { Link } from 'react-router-dom'
+import { previewCloudOutbound } from '../ai/hybridRouter.js'
 import ConsentDialog from '../components/ConsentDialog'
 import EmptyState from '../components/EmptyState'
 import useInvestigation from '../context/useInvestigation'
 import { isVerifiedCloudSnapshot } from '../security/securityEngine.js'
 
-const DESTINATION = 'Google Gemini through Firebase AI Logic (disabled in this build)'
-const PURPOSE =
-  'Potential cloud-assisted analysis of the selected security incident using only the minimized, validated cloud-payload-v1 content.'
 const EVIDENCE_PAGE_SIZE = 20
 const EMPTY_EVIDENCE_IDS = Object.freeze([])
 
@@ -148,13 +144,9 @@ function PrivacyFirewallPage() {
   } = useInvestigation()
   const [previewState, setPreviewState] = useState(null)
   const [evidencePaging, setEvidencePaging] = useState(null)
-  const [consentRequest, setConsentRequest] = useState(null)
-  const [consentOutcome, setConsentOutcome] = useState(null)
-  const [isCheckingConsent, setIsCheckingConsent] = useState(false)
+  const [review, setReview] = useState(null)
+  const [reviewOutcome, setReviewOutcome] = useState(null)
   const previewSequence = useRef(0)
-  const consentSequence = useRef(0)
-  const pendingConsent = useRef(null)
-  const currentConsentContext = useRef(null)
 
   const eventsById = useMemo(
     () => new Map(events.map((event) => [event.event_id, event])),
@@ -183,56 +175,10 @@ function PrivacyFirewallPage() {
         : selectedIncident
           ? { status: 'invalid', error: evidenceError }
           : { status: 'idle' }
-  const activeSnapshot =
-    activePreviewState.status === 'ready'
-      ? activePreviewState.preview.snapshot
-      : null
   const visibleEvidenceCount =
     evidencePaging?.selectionKey === selectionKey
       ? evidencePaging.count
       : EVIDENCE_PAGE_SIZE
-
-  const resolvePendingConsent = useCallback((approved) => {
-    const pending = pendingConsent.current
-    if (!pending) {
-      return
-    }
-    pendingConsent.current = null
-    setConsentRequest(null)
-    pending.resolve(
-      Object.freeze({
-        approved,
-        contentFingerprint: pending.contentFingerprint,
-      }),
-    )
-  }, [])
-
-  useLayoutEffect(() => {
-    currentConsentContext.current = {
-      activeInvestigationId,
-      selectedIncidentId,
-      snapshot: activeSnapshot,
-    }
-    const pending = pendingConsent.current
-    if (
-      pending &&
-      (pending.alertId !== selectedIncidentId ||
-        pending.investigationId !== activeInvestigationId ||
-        pending.snapshot !== currentConsentContext.current.snapshot)
-    ) {
-      pendingConsent.current = null
-      pending.resolve(
-        Object.freeze({
-          approved: false,
-          contentFingerprint: pending.contentFingerprint,
-        }),
-      )
-    }
-  }, [
-    activeInvestigationId,
-    activeSnapshot,
-    selectedIncidentId,
-  ])
 
   useEffect(() => {
     const sequence = ++previewSequence.current
@@ -362,147 +308,29 @@ function PrivacyFirewallPage() {
     selectionKey,
   ])
 
-  async function requestConsent() {
-    if (
-      activePreviewState.status !== 'ready' ||
-      isCheckingConsent ||
-      consentRequest
-    ) {
+  function openReview() {
+    if (activePreviewState.status !== 'ready') return
+    const { outboundSnapshot, message } = previewCloudOutbound(
+      activePreviewState.preview.snapshot,
+    )
+    if (!outboundSnapshot) {
+      setReviewOutcome({ preview: activePreviewState, status: 'rejected', message })
       return
     }
-    const snapshot = activePreviewState.preview.snapshot
-    const selectedAlertId = selectedIncidentId
-    const selectedInvestigationId = activeInvestigationId
-    const attempt = ++consentSequence.current
-    setConsentOutcome(null)
-    setIsCheckingConsent(true)
-
-    try {
-      const { OPERATING_MODES, routeInference } = await import(
-        '../ai/hybridRouter.js'
-      )
-      const result = await routeInference(snapshot, {
-        mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
-        consentHandler: (outboundSnapshot, { contentFingerprint }) =>
-          new Promise((resolve) => {
-            if (
-              !Object.isFrozen(outboundSnapshot) ||
-              typeof contentFingerprint !== 'string' ||
-              currentConsentContext.current?.selectedIncidentId !== selectedAlertId ||
-              currentConsentContext.current?.activeInvestigationId !==
-                selectedInvestigationId ||
-              currentConsentContext.current?.snapshot !== snapshot
-            ) {
-              resolve(
-                Object.freeze({
-                  approved: false,
-                  contentFingerprint,
-                }),
-              )
-              return
-            }
-            pendingConsent.current = {
-              resolve,
-              contentFingerprint,
-              snapshot,
-              alertId: selectedAlertId,
-              investigationId: selectedInvestigationId,
-              attempt,
-            }
-            setConsentRequest({
-              outboundSnapshot,
-              contentFingerprint,
-              snapshot,
-              alertId: selectedAlertId,
-              investigationId: selectedInvestigationId,
-            })
-          }),
-      })
-      if (attempt !== consentSequence.current) {
-        return
-      }
-      if (
-        currentConsentContext.current?.selectedIncidentId !== selectedAlertId ||
-        currentConsentContext.current?.activeInvestigationId !==
-          selectedInvestigationId ||
-        currentConsentContext.current?.snapshot !== snapshot
-      ) {
-        return
-      }
-      if (result.code === 'hybridRouter/consent-denied') {
-        setConsentOutcome({
-          snapshot,
-          status: 'cancelled',
-          message: 'Consent was cancelled. No content was transmitted.',
-        })
-      } else if (result.code === 'hybridRouter/cloud-analysis-disabled') {
-        setConsentOutcome({
-          snapshot,
-          status: 'blocked',
-          message:
-            'The router accepted the single-use consent receipt for this exact snapshot, then blocked execution. No inference request was made.',
-        })
-      } else {
-        setConsentOutcome({
-          snapshot,
-          status: 'rejected',
-          message:
-            result.message ||
-            'The router rejected this approval. No inference request was made.',
-        })
-      }
-    } catch (error) {
-      if (attempt === consentSequence.current) {
-        setConsentOutcome({
-          snapshot,
-          status: 'rejected',
-          message: getErrorMessage(
-            error,
-            'Consent validation failed. No inference request was made.',
-          ),
-        })
-      }
-    } finally {
-      if (attempt === consentSequence.current) {
-        setConsentRequest(null)
-        setIsCheckingConsent(false)
-      }
-    }
+    setReviewOutcome(null)
+    setReview({ preview: activePreviewState, outboundSnapshot })
   }
 
-  function approveConsent() {
-    const pending = pendingConsent.current
-    if (!pending) {
-      return
-    }
-    if (
-      pending.snapshot !== activeSnapshot ||
-      pending.alertId !== currentConsentContext.current?.selectedIncidentId ||
-      pending.investigationId !==
-        currentConsentContext.current?.activeInvestigationId
-    ) {
-      resolvePendingConsent(false)
-      setConsentOutcome({
-        snapshot: pending.snapshot,
-        status: 'cancelled',
-        message:
-          'The selected content changed. This approval was invalidated; nothing was transmitted.',
-      })
-      return
-    }
-    resolvePendingConsent(true)
-  }
-
-  function cancelConsent() {
-    const pending = pendingConsent.current
-    if (pending) {
-      resolvePendingConsent(false)
-      setConsentOutcome({
-        snapshot: pending.snapshot,
-        status: 'cancelled',
-        message: 'Consent was cancelled. No content was transmitted.',
-      })
-    }
+  function finishReview(approved) {
+    if (review?.preview !== activePreviewState) return
+    setReview(null)
+    setReviewOutcome({
+      preview: activePreviewState,
+      status: approved ? 'reviewed' : 'cancelled',
+      message: approved
+        ? 'Review confirmed on this device. Cloud investigations require fresh approval in AI Investigator.'
+        : 'Review cancelled. No content was transmitted.',
+    })
   }
 
   const stats = activePreviewState.preview?.privacyStatistics
@@ -540,7 +368,7 @@ function PrivacyFirewallPage() {
         </div>
         <span className="firewall-blocked-badge">
           <LockKeyhole size={15} aria-hidden="true" />
-          Cloud execution disabled
+          Local review only
         </span>
       </section>
 
@@ -816,37 +644,32 @@ function PrivacyFirewallPage() {
                     </div>
                     <p className="firewall-panel-description">
                       Validation passed in the existing Python runtime. This
-                      JSON is a preview only; production cloud inference is
-                      disabled.
+                      JSON stays on this device during review.
                     </p>
                     <pre className="firewall-payload-json">
                       {JSON.stringify(activePreviewState.preview.payload, null, 2)}
                     </pre>
                     <div className="firewall-consent-action">
                       <div>
-                        <strong>Consent is scoped to the exact final content</strong>
+                        <strong>Review the exact outbound content</strong>
                         <p>
-                          Every attempt uses a fresh, single-use router receipt.
-                          Approval does not enable cloud execution.
+                          Review confirms the preview on this device. AI Investigator asks for separate approval before any cloud request.
                         </p>
                       </div>
                       <button
                         className="button button-primary"
                         type="button"
-                        onClick={requestConsent}
-                        disabled={isCheckingConsent || Boolean(consentRequest)}
+                        onClick={openReview}
                       >
-                        {isCheckingConsent
-                          ? 'Waiting for consent…'
-                          : 'Review outbound content'}
+                        Review outbound content
                       </button>
                     </div>
-                    {consentOutcome?.snapshot === activeSnapshot && (
+                    {reviewOutcome?.preview === activePreviewState && (
                       <div
-                        className={`firewall-consent-outcome firewall-consent-${consentOutcome.status}`}
-                        role={consentOutcome.status === 'rejected' ? 'alert' : 'status'}
+                        className={`firewall-consent-outcome firewall-consent-${reviewOutcome.status}`}
+                        role={reviewOutcome.status === 'rejected' ? 'alert' : 'status'}
                       >
-                        {consentOutcome.message}
+                        {reviewOutcome.message}
                       </div>
                     )}
                   </section>
@@ -857,19 +680,14 @@ function PrivacyFirewallPage() {
         </>
       )}
 
-      {consentRequest?.snapshot === activeSnapshot &&
-        consentRequest.alertId === selectedIncidentId &&
-        consentRequest.investigationId === activeInvestigationId && (
-          <ConsentDialog
-            key={consentRequest.contentFingerprint}
-            outboundSnapshot={consentRequest.outboundSnapshot}
-            contentFingerprint={consentRequest.contentFingerprint}
-            destination={DESTINATION}
-            purpose={PURPOSE}
-            onApprove={approveConsent}
-            onCancel={cancelConsent}
-          />
-        )}
+      {review?.preview === activePreviewState && (
+        <ConsentDialog
+          localReview
+          outboundSnapshot={review.outboundSnapshot}
+          onApprove={() => finishReview(true)}
+          onCancel={() => finishReview(false)}
+        />
+      )}
     </div>
   )
 }

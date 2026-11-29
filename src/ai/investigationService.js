@@ -323,6 +323,10 @@ function metadataFromRoute(routeResult, mode, totalDurationMs) {
         : totalDurationMs,
     totalDurationMs,
     fallbackReason: routeResult?.fallbackReason ?? null,
+    ...(routeResult?.attemptedInferenceSource
+      ? { attemptedInferenceSource: routeResult.attemptedInferenceSource }
+      : {}),
+    ...(routeResult?.attemptedModel ? { attemptedModel: routeResult.attemptedModel } : {}),
   };
 }
 
@@ -565,6 +569,16 @@ async function executeAndNormalize({
   }
 
   const totalDurationMs = Math.round(getNowMs() - startedAt);
+  if (routeOptions.signal?.aborted) {
+    return failureResult({
+      status: 'cancelled',
+      mode,
+      code: 'hybridRouter/aborted',
+      message: 'Investigation was cancelled.',
+      durationMs: totalDurationMs,
+      vulnerabilityIntelligence,
+    });
+  }
   const metadata = metadataFromRoute(routeResult, mode, totalDurationMs);
   if (!routeResult?.ok) {
     return {
@@ -591,6 +605,10 @@ async function executeAndNormalize({
         vulnerabilityIntelligence,
       }),
       totalDurationMs,
+      ...(metadata.attemptedInferenceSource
+        ? { attemptedInferenceSource: metadata.attemptedInferenceSource }
+        : {}),
+      ...(metadata.attemptedModel ? { attemptedModel: metadata.attemptedModel } : {}),
     };
   }
 
@@ -666,17 +684,73 @@ async function executeAndNormalize({
       approvedNvdIntelligence,
     });
   } catch (error) {
+    const validationCode =
+      error instanceof PromptValidationError
+        ? error.code
+        : 'prompts/malformed-report';
+    const validationMessage =
+      typeof error?.message === 'string'
+        ? error.message
+        : 'AI response failed investigation report validation.';
+
+    if (
+      !routeOptions.signal?.aborted &&
+      routeOptions.ruleEngine &&
+      typeof routeOptions.ruleEngine.analyze === 'function'
+    ) {
+      try {
+        const analysis = await routeOptions.ruleEngine.analyze(payload, {
+          selectedMode: mode,
+          fallbackReason: validationCode,
+          ...(routeOptions.signal ? { signal: routeOptions.signal } : {}),
+        });
+        if (routeOptions.signal?.aborted) {
+          return failureResult({
+            status: 'cancelled',
+            mode,
+            code: 'hybridRouter/aborted',
+            message: 'Investigation was cancelled.',
+            durationMs: Math.round(getNowMs() - startedAt),
+            vulnerabilityIntelligence,
+          });
+        }
+        return {
+          ok: true,
+          ...metadata,
+          status: 'fallback',
+          inferenceSource: INFERENCE_SOURCES.RULE_ENGINE,
+          model: null,
+          fallbackReason: validationCode,
+          attemptedInferenceSource: metadata.inferenceSource,
+          attemptedModel: metadata.model,
+          report: null,
+          ruleAnalysis: analysis ?? null,
+          vulnerabilityIntelligence,
+        };
+      } catch (fallbackError) {
+        if (
+          routeOptions.signal?.aborted ||
+          fallbackError?.name === 'AbortError' ||
+          fallbackError?.code === 'securityRuntime/cancelled' ||
+          fallbackError?.code === 'hybridRouter/aborted'
+        ) {
+          return failureResult({
+            status: 'cancelled',
+            mode,
+            code: 'hybridRouter/aborted',
+            message: 'Investigation was cancelled.',
+            durationMs: Math.round(getNowMs() - startedAt),
+            vulnerabilityIntelligence,
+          });
+        }
+      }
+    }
+
     return failureResult({
       status: 'invalid_response',
       mode,
-      code:
-        error instanceof PromptValidationError
-          ? error.code
-          : 'prompts/malformed-report',
-      message:
-        typeof error?.message === 'string'
-          ? error.message
-          : 'AI response failed investigation report validation.',
+      code: validationCode,
+      message: validationMessage,
       durationMs: metadata.durationMs,
       inferenceSource: metadata.inferenceSource,
       model: metadata.model,

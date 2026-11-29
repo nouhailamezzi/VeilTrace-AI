@@ -4,7 +4,9 @@ import {
 } from './localAI';
 import { createSyntheticCloudSnapshot } from '../security/securityDevTestHelpers.js';
 import {
+  CLOUD_EXECUTION_ENABLED,
   detectHybridCapabilities,
+  INFERENCE_SOURCES,
   OPERATING_MODES,
   registerConsentHandler,
   registerPrivacyFirewall,
@@ -96,13 +98,15 @@ export async function runHybridRouterDevTest(options = {}) {
         Object.isFrozen(payload) &&
         typeof payload.prompt === 'string' &&
         payload.prompt.length > 0 &&
-        typeof context.contentFingerprint === 'string';
+        typeof context.contentFingerprint === 'string' &&
+        typeof context.consentChallenge === 'string';
       if (!validConsentInput) {
         return false;
       }
       return Object.freeze({
         approved: true,
         contentFingerprint: context.contentFingerprint,
+        consentChallenge: context.consentChallenge,
       });
     });
 
@@ -172,19 +176,75 @@ export async function runHybridRouterDevTest(options = {}) {
         Object.freeze({
           approved: false,
           contentFingerprint: context.contentFingerprint,
+          consentChallenge: context.consentChallenge,
         }),
       hybridExecutor: blockedCloudExecutor,
     });
 
     const productionCloudGateResult = await routeInference(verifiedSnapshot, {
       mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+      allowMockCloudExecutorForTests: true,
       consentHandler: async (_payload, context) =>
         Object.freeze({
           approved: true,
           contentFingerprint: context.contentFingerprint,
+          consentChallenge: context.consentChallenge,
+        }),
+      hybridExecutor: mockedCloudExecutor,
+    });
+
+    const preDispatchAbortController = new AbortController();
+    preDispatchAbortController.abort();
+    const abortedBeforeDispatchResult = await routeInference(verifiedSnapshot, {
+      mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+      allowMockCloudExecutorForTests: true,
+      signal: preDispatchAbortController.signal,
+      consentHandler: async (_payload, context) =>
+        Object.freeze({
+          approved: true,
+          contentFingerprint: context.contentFingerprint,
+          consentChallenge: context.consentChallenge,
         }),
       hybridExecutor: blockedCloudExecutor,
     });
+
+    const appCheckFallbackResult = await routeInference(verifiedSnapshot, {
+      mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+      allowMockCloudExecutorForTests: true,
+      consentHandler: async (_payload, context) =>
+        Object.freeze({
+          approved: true,
+          contentFingerprint: context.contentFingerprint,
+          consentChallenge: context.consentChallenge,
+        }),
+      hybridExecutor: async () => {
+        const err = new Error('Simulated App Check failure.');
+        err.code = 'ai/app-check-failed';
+        throw err;
+      },
+    });
+
+    const missingRuleEngineRestore = registerRuleEngine(null);
+    let appCheckErrorResult;
+    try {
+      appCheckErrorResult = await routeInference(verifiedSnapshot, {
+        mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+        allowMockCloudExecutorForTests: true,
+        consentHandler: async (_payload, context) =>
+          Object.freeze({
+            approved: true,
+            contentFingerprint: context.contentFingerprint,
+          consentChallenge: context.consentChallenge,
+          }),
+        hybridExecutor: async () => {
+          const err = new Error('Simulated App Check failure.');
+          err.code = 'ai/app-check-failed';
+          throw err;
+        },
+      });
+    } finally {
+      missingRuleEngineRestore();
+    }
 
     const rawPayloadResult = await routeInference(
       {
@@ -272,6 +332,7 @@ export async function runHybridRouterDevTest(options = {}) {
         Object.freeze({
           approved: true,
           contentFingerprint: context.contentFingerprint,
+          consentChallenge: context.consentChallenge,
         }),
       hybridExecutor: blockedCloudExecutor,
     });
@@ -289,6 +350,7 @@ export async function runHybridRouterDevTest(options = {}) {
         return Object.freeze({
           approved: true,
           contentFingerprint: context.contentFingerprint,
+          consentChallenge: context.consentChallenge,
         });
       },
       hybridExecutor: mockedCloudExecutor,
@@ -305,6 +367,7 @@ export async function runHybridRouterDevTest(options = {}) {
         return Object.freeze({
           approved: true,
           contentFingerprint: context.contentFingerprint,
+          consentChallenge: context.consentChallenge,
         });
       },
       hybridExecutor: async (_prompt, executionOptions) => {
@@ -345,6 +408,7 @@ export async function runHybridRouterDevTest(options = {}) {
       consumedReceipt ??= Object.freeze({
         approved: true,
         contentFingerprint: context.contentFingerprint,
+        consentChallenge: context.consentChallenge,
       });
       return consumedReceipt;
     };
@@ -417,7 +481,6 @@ export async function runHybridRouterDevTest(options = {}) {
     const pinnedAdapterIsReused =
       pinnedAI.chromeAdapterFactory() === pinnedAdapter &&
       adapterFactoryCalls === 1;
-
     const checks = [
       assertTest(
         missingFirewallResult.code ===
@@ -438,9 +501,31 @@ export async function runHybridRouterDevTest(options = {}) {
         'explicit denial blocks cloud inference'
       ),
       assertTest(
-        productionCloudGateResult.code ===
-          'hybridRouter/cloud-analysis-disabled',
-        'production cloud execution stays blocked without the test-only mock gate'
+        productionCloudGateResult.ok === true &&
+          productionCloudGateResult.inferenceSource ===
+            INFERENCE_SOURCES.IN_CLOUD &&
+          productionCloudGateResult.fallbackReason ===
+            'on-device-unavailable-cloud-fallback',
+        'approved cloud-assisted inference executes through the hybrid pathway'
+      ),
+      assertTest(
+        abortedBeforeDispatchResult.status === 'cancelled' &&
+          abortedBeforeDispatchResult.code === 'hybridRouter/aborted' &&
+          blockedCloudInvocationCount === 0,
+        'cancellation before dispatch prevents hybrid executor invocation'
+      ),
+      assertTest(
+        appCheckFallbackResult.ok === true &&
+          appCheckFallbackResult.status === 'fallback' &&
+          appCheckFallbackResult.inferenceSource === 'rule_engine' &&
+          appCheckFallbackResult.fallbackReason === 'ai/app-check-failed',
+        'App Check failure triggers only the local deterministic fallback'
+      ),
+      assertTest(
+        appCheckErrorResult.ok === false &&
+          appCheckErrorResult.status === 'error' &&
+          appCheckErrorResult.code === 'ai/app-check-failed',
+        'App Check failure is surfaced without falling back when rule engine is absent'
       ),
       assertTest(
         rawPayloadResult.code === 'hybridRouter/raw-data-prohibited',
@@ -524,12 +609,380 @@ export async function runHybridRouterDevTest(options = {}) {
         'blocked requests never reach cloud-capable executors'
       ),
       assertTest(
-        mockedCloudInvocationCount === 4,
+        mockedCloudInvocationCount === 5,
         'approved test requests reach only the mock executor'
       ),
     ];
 
+    if (!CLOUD_EXECUTION_ENABLED) {
+      // -----------------------------------------------------------------------
+      // Production-cloud-blocking regression test.
+      // Does NOT use allowMockCloudExecutorForTests. Proves CLOUD_EXECUTION_ENABLED=false
+      // blocks execution even when consent is fully granted and the payload is valid.
+      // -----------------------------------------------------------------------
+      let productionBlockedExecutorInvoked = false;
+      const productionBlockedResult = await routeInference(verifiedSnapshot, {
+        mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+        // No allowMockCloudExecutorForTests flag — simulates production gate.
+        consentHandler: async (_payload, context) =>
+          Object.freeze({
+            approved: true,
+            contentFingerprint: context.contentFingerprint,
+            consentChallenge: context.consentChallenge,
+          }),
+        hybridExecutor: async () => {
+          productionBlockedExecutorInvoked = true;
+          throw new Error(
+            'Production gate regression: executor must never be reached when CLOUD_EXECUTION_ENABLED=false.',
+          );
+        },
+      });
+      checks.push(
+    assertTest(
+      productionBlockedResult.ok === false &&
+        productionBlockedResult.code ===
+          'hybridRouter/cloud-analysis-disabled' &&
+        productionBlockedResult.status === 'blocked' &&
+        !productionBlockedExecutorInvoked,
+      'CLOUD_EXECUTION_ENABLED=false blocks production execution even after valid consent',
+    )
+  );
+    }
+
     let cloudAssistedRuntimeResult = null;
+    const lateResponseController = new AbortController();
+let lateExecutorInvoked = false;
+
+const lateResponseResult = await routeInference(
+  verifiedSnapshot,
+  {
+    mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+    allowMockCloudExecutorForTests: true,
+    signal: lateResponseController.signal,
+
+    consentHandler: async (_payload, context) =>
+      Object.freeze({
+        approved: true,
+        contentFingerprint: context.contentFingerprint,
+        consentChallenge: context.consentChallenge,
+      }),
+
+    hybridExecutor: async () => {
+      lateExecutorInvoked = true;
+
+      lateResponseController.abort();
+
+      return {
+        inferenceSource: INFERENCE_SOURCES.IN_CLOUD,
+        model: 'mock-model',
+        text: 'Synthetic late response',
+      };
+    },
+  }
+);
+
+checks.push(
+  assertTest(
+    lateExecutorInvoked &&
+      lateResponseResult.ok === false &&
+      lateResponseResult.status === 'cancelled' &&
+      lateResponseResult.code === 'hybridRouter/aborted' &&
+      lateResponseResult.text === null &&
+      lateResponseResult.inferenceSource ===
+        INFERENCE_SOURCES.NONE,
+    'Late hybrid response is discarded after cancellation'
+  )
+);
+
+    // Pre-cancelled rule-engine execution
+    const preCancelledRuleController = new AbortController();
+    preCancelledRuleController.abort();
+    let preCancelledRuleInvoked = false;
+    const preCancelledRuleResult = await routeInference(
+      { prompt: SYNTHETIC_SANITIZED_PROMPT, sanitized: true },
+      {
+        mode: OPERATING_MODES.ESSENTIAL_SECURITY,
+        signal: preCancelledRuleController.signal,
+        ruleEngine: {
+          async analyze() {
+            preCancelledRuleInvoked = true;
+            return { summary: 'Should not run.' };
+          },
+        },
+      }
+    );
+    checks.push(
+      assertTest(
+        !preCancelledRuleInvoked &&
+          preCancelledRuleResult.ok === false &&
+          preCancelledRuleResult.status === 'cancelled' &&
+          preCancelledRuleResult.code === 'hybridRouter/aborted' &&
+          preCancelledRuleResult.text === null &&
+          preCancelledRuleResult.ruleAnalysis === null,
+        'Pre-cancelled rule-engine execution does not invoke analyzer'
+      )
+    );
+
+    // Cancellation during rule-engine execution (AbortError / securityRuntime/cancelled)
+    const duringRuleAbortController = new AbortController();
+    const duringRuleAbortResult = await routeInference(
+      { prompt: SYNTHETIC_SANITIZED_PROMPT, sanitized: true },
+      {
+        mode: OPERATING_MODES.ESSENTIAL_SECURITY,
+        signal: duringRuleAbortController.signal,
+        ruleEngine: {
+          async analyze() {
+            duringRuleAbortController.abort();
+            const err = new Error('Python worker cancelled.');
+            err.code = 'securityRuntime/cancelled';
+            throw err;
+          },
+        },
+      }
+    );
+    checks.push(
+      assertTest(
+        duringRuleAbortResult.ok === false &&
+          duringRuleAbortResult.status === 'cancelled' &&
+          duringRuleAbortResult.code === 'hybridRouter/aborted' &&
+          duringRuleAbortResult.text === null &&
+          duringRuleAbortResult.ruleAnalysis === null,
+        'Rule-engine cancellation exception returns consistent cancelled result'
+      )
+    );
+
+    // Late rule-engine response rejection
+    const lateRuleController = new AbortController();
+    const lateRuleResult = await routeInference(
+      { prompt: SYNTHETIC_SANITIZED_PROMPT, sanitized: true },
+      {
+        mode: OPERATING_MODES.ESSENTIAL_SECURITY,
+        signal: lateRuleController.signal,
+        ruleEngine: {
+          async analyze() {
+            lateRuleController.abort();
+            return { summary: 'Late rule-engine result should be discarded.' };
+          },
+        },
+      }
+    );
+    checks.push(
+      assertTest(
+        lateRuleResult.ok === false &&
+          lateRuleResult.status === 'cancelled' &&
+          lateRuleResult.code === 'hybridRouter/aborted' &&
+          lateRuleResult.text === null &&
+          lateRuleResult.ruleAnalysis === null,
+        'Late rule-engine response is discarded after cancellation'
+      )
+    );
+
+    // Private AI cancellation without unauthorized fallback
+    const privateCancelController = new AbortController();
+    privateCancelController.abort();
+    let privateFallbackRuleInvoked = false;
+    const privateCancelResult = await routeInference(
+      { prompt: SYNTHETIC_SANITIZED_PROMPT, sanitized: true },
+      {
+        mode: OPERATING_MODES.PRIVATE_AI,
+        signal: privateCancelController.signal,
+        ruleEngine: {
+          async analyze() {
+            privateFallbackRuleInvoked = true;
+            return { summary: 'Fallback should not run on cancellation.' };
+          },
+        },
+      }
+    );
+    checks.push(
+      assertTest(
+        !privateFallbackRuleInvoked &&
+          privateCancelResult.ok === false &&
+          privateCancelResult.status === 'cancelled' &&
+          privateCancelResult.code === 'hybridRouter/aborted' &&
+          privateCancelResult.text === null &&
+          privateCancelResult.inferenceSource === INFERENCE_SOURCES.NONE,
+        'Private AI cancellation returns cancelled without triggering fallback'
+      )
+    );
+
+    // Offline local AI cancellation
+    if (typeof navigator !== 'undefined') {
+      Object.defineProperty(navigator, 'onLine', {
+        configurable: true,
+        value: false,
+      });
+    }
+    const offlineCancelController = new AbortController();
+    let offlineFallbackRuleInvoked = false;
+    const offlineCancelResult = await routeInference(verifiedSnapshot, {
+      mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+      allowMockCloudExecutorForTests: true,
+      signal: offlineCancelController.signal,
+      consentHandler: async (_payload, context) => {
+        offlineCancelController.abort();
+        return Object.freeze({
+          approved: true,
+          contentFingerprint: context.contentFingerprint,
+          consentChallenge: context.consentChallenge,
+        });
+      },
+      ruleEngine: {
+        async analyze() {
+          offlineFallbackRuleInvoked = true;
+          return { summary: 'Fallback should not run on offline cancellation.' };
+        },
+      },
+      hybridExecutor: blockedCloudExecutor,
+    });
+    if (typeof navigator !== 'undefined') {
+      Object.defineProperty(navigator, 'onLine', {
+        configurable: true,
+        value: true,
+      });
+    }
+    checks.push(
+      assertTest(
+        !offlineFallbackRuleInvoked &&
+          offlineCancelResult.ok === false &&
+          offlineCancelResult.status === 'cancelled' &&
+          offlineCancelResult.code === 'hybridRouter/aborted' &&
+          offlineCancelResult.text === null &&
+          offlineCancelResult.inferenceSource === INFERENCE_SOURCES.NONE,
+        'Offline local AI cancellation returns cancelled without triggering fallback'
+      )
+    );
+
+    // Cloned receipt with stale consentChallenge is rejected
+    let capturedOriginalReceipt = null;
+    await routeInference(verifiedSnapshot, {
+      mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+      allowMockCloudExecutorForTests: true,
+      consentHandler: async (_payload, context) => {
+        capturedOriginalReceipt = Object.freeze({
+          approved: true,
+          contentFingerprint: context.contentFingerprint,
+          consentChallenge: context.consentChallenge,
+        });
+        return capturedOriginalReceipt;
+      },
+      hybridExecutor: async () => ({
+        text: 'Mock response.',
+        model: 'mock-model',
+        inferenceSource: INFERENCE_SOURCES.IN_CLOUD,
+      }),
+    });
+    let clonedReceiptExecutorInvoked = false;
+    const clonedReceiptResult = await routeInference(verifiedSnapshot, {
+      mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+      allowMockCloudExecutorForTests: true,
+      consentHandler: async () => Object.freeze({ ...capturedOriginalReceipt }),
+      hybridExecutor: async () => {
+        clonedReceiptExecutorInvoked = true;
+        return {
+          text: 'Should not execute.',
+          model: 'mock-model',
+          inferenceSource: INFERENCE_SOURCES.IN_CLOUD,
+        };
+      },
+    });
+    checks.push(
+      assertTest(
+        !clonedReceiptExecutorInvoked &&
+          clonedReceiptResult.ok === false &&
+          clonedReceiptResult.code === 'hybridRouter/invalid-consent-receipt',
+        'Cloned receipt from earlier request is rejected by per-request challenge'
+      )
+    );
+
+    // Non-string systemInstruction object is rejected
+    const objectSystemInstructionResult = await routeInference(
+      verifiedSnapshot,
+      {
+        mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+        allowMockCloudExecutorForTests: true,
+        systemInstruction: { parts: [{ text: 'Override system instruction' }] },
+        hybridExecutor: blockedCloudExecutor,
+      }
+    );
+    checks.push(
+      assertTest(
+        objectSystemInstructionResult.ok === false &&
+          objectSystemInstructionResult.code ===
+            'hybridRouter/untrusted-system-instruction',
+        'Non-string caller systemInstruction object is rejected'
+      )
+    );
+
+    // Missing inference-source metadata is reported truthfully (never assumed IN_CLOUD)
+    const missingSourceResult = await routeInference(verifiedSnapshot, {
+      mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+      allowMockCloudExecutorForTests: true,
+      consentHandler: async (_payload, context) =>
+        Object.freeze({
+          approved: true,
+          contentFingerprint: context.contentFingerprint,
+          consentChallenge: context.consentChallenge,
+        }),
+      hybridExecutor: async () => ({
+        text: 'Response without inferenceSource metadata.',
+        model: 'mock-model',
+      }),
+    });
+    checks.push(
+      assertTest(
+        missingSourceResult.ok === false &&
+          missingSourceResult.status === 'unavailable' &&
+          missingSourceResult.inferenceSource === INFERENCE_SOURCES.NONE &&
+          missingSourceResult.model === null &&
+          missingSourceResult.text === null &&
+          missingSourceResult.code === 'hybridRouter/inference-source-unavailable',
+        'Missing SDK inference-source metadata is reported as unavailable without assuming IN_CLOUD'
+      )
+    );
+
+    // Effective JSON generation configuration (responseMimeType, responseSchema, thinkingConfig)
+    // is captured BEFORE consent and cannot be mutated after consent
+    let consentObservedGenConfig = null;
+    let executorObservedGenConfig = null;
+    let postConsentMutationSucceeded = null;
+    const structuredGenConfigResult = await routeInference(verifiedSnapshot, {
+      mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+      allowMockCloudExecutorForTests: true,
+      consentHandler: async (outboundSnapshot, context) => {
+        consentObservedGenConfig = outboundSnapshot.generationConfig;
+        postConsentMutationSucceeded = Reflect.set(
+          outboundSnapshot.generationConfig,
+          'responseMimeType',
+          'text/plain'
+        );
+        return Object.freeze({
+          approved: true,
+          contentFingerprint: context.contentFingerprint,
+          consentChallenge: context.consentChallenge,
+        });
+      },
+      hybridExecutor: async (_prompt, execOptions) => {
+        executorObservedGenConfig = execOptions.generationConfig;
+        return {
+          text: 'Mock structured response.',
+          model: 'mock-model',
+          inferenceSource: INFERENCE_SOURCES.IN_CLOUD,
+        };
+      },
+    });
+    checks.push(
+      assertTest(
+        structuredGenConfigResult.ok === true &&
+          postConsentMutationSucceeded === false &&
+          consentObservedGenConfig?.responseMimeType === 'application/json' &&
+          consentObservedGenConfig?.responseSchema?.type === 'object' &&
+          consentObservedGenConfig?.thinkingConfig?.thinkingLevel !== undefined &&
+          executorObservedGenConfig?.responseMimeType === 'application/json' &&
+          executorObservedGenConfig?.responseSchema?.type === 'object',
+        'Effective JSON generationConfig and schema are captured in consent and immutable'
+      )
+    );
     if (options.runLiveCloudTest === true) {
       cloudAssistedRuntimeResult = await routeInference(
         { prompt: SYNTHETIC_SANITIZED_PROMPT, sanitized: true },

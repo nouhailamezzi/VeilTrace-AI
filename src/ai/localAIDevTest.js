@@ -137,6 +137,64 @@ export async function runLocalAIDevTest(options = {}) {
   }
 }
 
+export async function runLocalAINetworkIsolationTest() {
+  const checks = [];
+  if (!import.meta.env.DEV || import.meta.env.PROD) return { ok: false, checks };
+
+  const descriptor = Object.getOwnPropertyDescriptor(window, 'LanguageModel');
+  const appCheckKey = Symbol.for('veiltrace.firebase.appCheck');
+  const existingAppCheck = window[appCheckKey];
+  const fixtureResponse = 'Simulated Prompt API response.';
+  let availability = 'available';
+  let promptCalls = 0;
+
+  Object.defineProperty(window, 'LanguageModel', {
+    configurable: true,
+    value: {
+      availability: async () => availability,
+      create: async () => ({
+        prompt: async () => {
+          promptCalls += 1;
+          return fixtureResponse;
+        },
+      }),
+    },
+  });
+
+  try {
+    const result = await generateLocalResponse(SYNTHETIC_LOCAL_SECURITY_PROMPT);
+    checks.push({
+      name: 'Firebase Hybrid SDK dispatches to the simulated Prompt API only',
+      passed: result.inferenceSource === 'on_device' &&
+        result.text === fixtureResponse && promptCalls === 1,
+    });
+    checks.push({
+      name: 'Private AI leaves production App Check state untouched',
+      passed: window[appCheckKey] === existingAppCheck,
+    });
+
+    availability = 'unavailable';
+    let code;
+    try {
+      await generateLocalResponse(SYNTHETIC_LOCAL_SECURITY_PROMPT);
+    } catch (error) {
+      code = error?.code;
+    }
+    checks.push({
+      name: 'Unavailable on-device capability blocks inference and App Check',
+      passed: code === 'localAI/unavailable' && promptCalls === 1 &&
+        window[appCheckKey] === existingAppCheck,
+    });
+    return { ok: checks.every((check) => check.passed), checks };
+  } finally {
+    if (descriptor) {
+      Object.defineProperty(window, 'LanguageModel', descriptor);
+    } else {
+      delete window.LanguageModel;
+    }
+  }
+}
+
 if (
   import.meta.env.DEV &&
   !import.meta.env.PROD &&
@@ -144,4 +202,5 @@ if (
 ) {
   window.__veiltraceLocalAIStatus = runLocalAIStatusTest;
   window.__veiltraceLocalAITest = runLocalAIDevTest;
+  window.__veiltraceLocalAINetworkIsolationTest = runLocalAINetworkIsolationTest;
 }

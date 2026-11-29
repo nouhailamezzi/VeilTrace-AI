@@ -19,7 +19,7 @@ from privacy import (
     sanitize_event,
     validate_cloud_payload,
 )
-from privacy.pii_detector import scan_sensitive
+from privacy.pii_detector import detect_text, scan_sensitive
 from privacy.privacy_filter import has_sensitive_content, validate_alert
 
 
@@ -540,6 +540,18 @@ def _run_synthetic_parity(request: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _screen_report_text(request: dict[str, Any]) -> dict[str, Any]:
+    record = _require_record(request, "Report privacy check", {"texts"})
+    texts = record["texts"]
+    if (
+        not isinstance(texts, list)
+        or len(texts) > 2000
+        or any(not isinstance(text, str) or len(text) > MAX_LOG_LINE_CHARS for text in texts)
+    ):
+        raise _RequestError("securityRuntime/invalid-input", "Invalid report text.")
+    return {"safe": not any(detect_text(text) for text in texts)}
+
+
 def _dispatch(request: Any) -> dict[str, Any]:
     record = _require_record(
         request,
@@ -556,6 +568,7 @@ def _dispatch(request: Any) -> dict[str, Any]:
             "relativeTime",
             "events",
             "fixture",
+            "texts",
         },
     )
     operation = record["operation"]
@@ -568,6 +581,8 @@ def _dispatch(request: Any) -> dict[str, Any]:
         return _detect_events(operation_data)
     if operation == "sanitize_event":
         return _sanitize_event(operation_data)
+    if operation == "screen_report_text":
+        return _screen_report_text(operation_data)
     if operation == "sanitize_records":
         return _sanitize_records(operation_data)
     if operation == "clear_context":

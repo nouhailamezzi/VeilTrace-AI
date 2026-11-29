@@ -1,3 +1,4 @@
+import { CLOUD_SUMMARY_EVIDENCE_ID } from '../ai/prompts.js'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
@@ -192,7 +193,15 @@ export async function runInvestigatorPageDevTests() {
     routeInference: async (payload, options) => {
       routeCalls.push({ payload, options })
       if (options.mode === OPERATING_MODES.CLOUD_ASSISTED_AI) {
-        return routeInference(payload, options)
+        return routeInference(payload, {
+          ...options,
+          allowMockCloudExecutorForTests: true,
+          hybridExecutor: async () => ({
+            text: makeReport(CLOUD_SUMMARY_EVIDENCE_ID),
+            model: 'gemini-3.5-flash-lite',
+            inferenceSource: INFERENCE_SOURCES.IN_CLOUD,
+          }),
+        })
       }
       if (options.mode === OPERATING_MODES.ESSENTIAL_SECURITY) {
         return {
@@ -321,10 +330,10 @@ export async function runInvestigatorPageDevTests() {
       checks,
       'Existing incident selection shows real shared statistics and local evidence timeline',
       firstSelected === true &&
-        container.textContent.includes('Events analyzed') &&
-        container.textContent.includes(String(fixture.events.length)) &&
-        container.textContent.includes('LOCAL-SYNTHETIC-EVIDENCE') &&
-        container.textContent.includes('Evidence timeline · local only'),
+      container.textContent.includes('Events analyzed') &&
+      container.textContent.includes(String(fixture.events.length)) &&
+      container.textContent.includes('LOCAL-SYNTHETIC-EVIDENCE') &&
+      container.textContent.includes('Evidence timeline · local only'),
     )
     record(
       checks,
@@ -506,9 +515,9 @@ export async function runInvestigatorPageDevTests() {
       checks,
       'A private result is discarded after the selected incident changes',
       staleSelectedFirst === true &&
-        staleCalls.length === 1 &&
-        !staleContainer.textContent.includes('stale-synthetic-model') &&
-        !staleContainer.textContent.includes('Schema and evidence validated'),
+      staleCalls.length === 1 &&
+      !staleContainer.textContent.includes('stale-synthetic-model') &&
+      !staleContainer.textContent.includes('Schema and evidence validated'),
     )
     let staleSelectedSecond = false
     await act(async () => {
@@ -539,9 +548,9 @@ export async function runInvestigatorPageDevTests() {
       checks,
       'A pending result is discarded after the selected operating mode changes',
       staleSelectedSecond === true &&
-        staleCalls.length === 2 &&
-        !staleContainer.textContent.includes('Stale deterministic result.') &&
-        !staleContainer.textContent.includes('Python security analysis'),
+      staleCalls.length === 2 &&
+      !staleContainer.textContent.includes('Stale deterministic result.') &&
+      !staleContainer.textContent.includes('Python security analysis'),
     )
     await act(async () => {
       staleRoot.unmount()
@@ -648,7 +657,7 @@ export async function runInvestigatorPageDevTests() {
       'Cloud consent displays exact final content and fingerprint with approval unselected',
       dialog?.open === true &&
       dialog.textContent.includes('Google Gemini through Firebase AI Logic') &&
-      dialog.textContent.includes('Potential cloud-assisted analysis') &&
+      dialog.textContent.includes('Hybrid analysis of this incident') &&
       dialog.textContent.includes(snapshot.payload.rule_id) &&
       dialog.textContent.includes('Content fingerprint') &&
       consentCheckbox?.checked === false &&
@@ -676,14 +685,18 @@ export async function runInvestigatorPageDevTests() {
     })
     await act(async () => {
       clickButton(approvalDialog, 'Approve this snapshot')?.click()
-      await new Promise((resolve) => setTimeout(resolve, 0))
     })
+    for (let attempt = 0; attempt < 100 && !container.textContent.includes('Schema and evidence validated'); attempt += 1) {
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 10)))
+    }
     record(
       checks,
-      'Fresh cloud approval reaches the existing router, which blocks production execution',
+      'Fresh cloud approval executes through the hybrid router and renders validated report',
       approvalDialog?.open === false &&
-      container.textContent.includes('router blocked execution') &&
-      container.textContent.includes('No cloud inference request was made.') &&
+      container.textContent.includes('Schema and evidence validated') &&
+      container.textContent.includes('Cloud AI') &&
+      container.textContent.includes('gemini-3.5-flash-lite') &&
+      container.textContent.includes('on-device-unavailable-cloud-fallback') &&
       outboundRequests === 0,
     )
 
@@ -762,10 +775,10 @@ export async function runInvestigatorPageDevTests() {
       checks,
       'Cancellation during cloud snapshot preparation prevents consent dialog and inference',
       cloudCancelSelected === true &&
-        cloudCancelContainer.querySelector('dialog')?.open !== true &&
-        cloudRouteCalls.length === 0 &&
-        cloudCancelContainer.textContent.includes('Investigation cancelled') &&
-        !cloudCancelContainer.textContent.includes('Schema and evidence validated'),
+      cloudCancelContainer.querySelector('dialog')?.open !== true &&
+      cloudRouteCalls.length === 0 &&
+      cloudCancelContainer.textContent.includes('Investigation cancelled') &&
+      !cloudCancelContainer.textContent.includes('Schema and evidence validated'),
     )
     await act(async () => {
       cloudCancelRoot.unmount()

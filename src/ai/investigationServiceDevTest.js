@@ -1,3 +1,5 @@
+import { AIError } from 'firebase/ai';
+import { routeInference } from './hybridRouter.js';
 import { createThreatIntelligenceService } from './threatIntelligence.js';
 import {
   createInvestigationService,
@@ -215,10 +217,12 @@ export async function runInvestigationServiceDevTest() {
           );
           const receipt = await options.consentHandler(payload, {
             contentFingerprint: 'synthetic-fingerprint',
+            consentChallenge: 'synthetic-challenge',
           });
           assert(
             receipt.approved === true &&
-              receipt.contentFingerprint === 'synthetic-fingerprint',
+              receipt.contentFingerprint === 'synthetic-fingerprint' &&
+              receipt.consentChallenge === 'synthetic-challenge',
             'Fresh consent was not bound to the exact router fingerprint.'
           );
           return {
@@ -237,11 +241,12 @@ export async function runInvestigationServiceDevTest() {
           cloudSnapshot,
         },
         {
-          consentHandler: async (_snapshot, { contentFingerprint }) => {
+          consentHandler: async (_snapshot, { contentFingerprint, consentChallenge }) => {
             consentCalls += 1;
             return Object.freeze({
               approved: true,
               contentFingerprint,
+              consentChallenge,
             });
           },
         }
@@ -329,6 +334,7 @@ export async function runInvestigationServiceDevTest() {
           routeCalls += 1;
           const receipt = await options.consentHandler(payload, {
             contentFingerprint: 'synthetic-denied-fingerprint',
+            consentChallenge: 'synthetic-denied-challenge',
           });
           assert(receipt.approved === false, 'Denied consent was not preserved.');
           return {
@@ -352,6 +358,7 @@ export async function runInvestigationServiceDevTest() {
             return Object.freeze({
               approved: false,
               contentFingerprint: 'synthetic-denied-fingerprint',
+              consentChallenge: 'synthetic-denied-challenge',
             });
           },
         }
@@ -554,6 +561,198 @@ export async function runInvestigationServiceDevTest() {
       assert(
         firewallCalls === 0 && routeCalls === 0,
         'Confidential canary data reached firewall or cloud route callbacks.'
+      );
+    })
+  );
+
+  cases.push(
+    await runAsyncCase('invalid JSON and truncated response are rejected without fallback when no ruleEngine is provided', async () => {
+      const invalidService = createInvestigationService({
+        routeInference: async () => ({
+          ok: true,
+          status: 'success',
+          inferenceSource: INFERENCE_SOURCES.ON_DEVICE,
+          model: 'mock-on-device-model',
+          durationMs: 12,
+          fallbackReason: null,
+          text: 'Here is the analysis: not valid JSON',
+        }),
+      });
+      const invalidRes = await invalidService.investigateIncident({
+        mode: OPERATING_MODES.PRIVATE_AI,
+        incident: { incidentSummary: 'Test', evidence: TEST_EVIDENCE },
+      });
+      assert(!invalidRes.ok && invalidRes.status === 'invalid_response' && invalidRes.code === 'prompts/malformed-report', 'Invalid JSON was not rejected.');
+
+      const truncatedService = createInvestigationService({
+        routeInference: async () => ({
+          ok: true,
+          status: 'success',
+          inferenceSource: INFERENCE_SOURCES.ON_DEVICE,
+          model: 'mock-on-device-model',
+          durationMs: 12,
+          text: '{"incidentSummary": "Truncated',
+        }),
+      });
+      const truncatedRes = await truncatedService.investigateIncident({
+        mode: OPERATING_MODES.PRIVATE_AI,
+        incident: { incidentSummary: 'Test', evidence: TEST_EVIDENCE },
+      });
+      assert(!truncatedRes.ok && truncatedRes.status === 'invalid_response' && truncatedRes.code === 'prompts/malformed-report', 'Truncated JSON was not rejected.');
+
+      const badRefService = createInvestigationService({
+        routeInference: async () => ({
+          ok: true,
+          status: 'success',
+          inferenceSource: INFERENCE_SOURCES.ON_DEVICE,
+          model: 'mock-on-device-model',
+          durationMs: 12,
+          text: makeReport({ evidenceId: 'E-999' }),
+        }),
+      });
+      const badRefRes = await badRefService.investigateIncident({
+        mode: OPERATING_MODES.PRIVATE_AI,
+        incident: { incidentSummary: 'Test', evidence: TEST_EVIDENCE },
+      });
+      assert(!badRefRes.ok && badRefRes.status === 'invalid_response' && badRefRes.code === 'prompts/unsupported-evidence-reference', 'Unsupported evidence reference was not rejected.');
+    })
+  );
+
+  for (const [failure, expectedReason] of [
+    [new AIError('fetch-error', 'Service unavailable', { status: 503 }), 'fetch-error (HTTP 503)'],
+    [new AIError('fetch-error', 'Server error', { status: 500 }), 'fetch-error (HTTP 500)'],
+    [new AIError('fetch-error', 'Rate limit', { status: 429 }), 'fetch-error (HTTP 429)'],
+    [new DOMException('Timeout has expired.', 'AbortError'), 'hybridRouter/timeout'],
+  ]) {
+    cases.push(await runAsyncCase(`${expectedReason} falls back locally without retrying inference`, async () => {
+      let executorCalls = 0;
+      let analyzerCalls = 0;
+      let selectedModel;
+      const service = createInvestigationService({
+        routeInference: (payload, options) => routeInference(payload, {
+          ...options,
+          allowMockCloudExecutorForTests: true,
+          hybridExecutor: async (_prompt, { model }) => {
+            executorCalls += 1;
+            selectedModel = model;
+            throw failure;
+          },
+        }),
+      });
+      const result = await service.investigateIncident(
+        { mode: OPERATING_MODES.CLOUD_ASSISTED_AI, cloudSnapshot },
+        {
+          consentHandler: async (_snapshot, { contentFingerprint, consentChallenge }) =>
+            Object.freeze({ approved: true, contentFingerprint, consentChallenge }),
+          ruleEngine: {
+            async analyze(_payload, { fallbackReason }) {
+              analyzerCalls += 1;
+              assert(fallbackReason === expectedReason, 'Rule engine lost the failure reason.');
+              return { summary: 'Deterministic fallback.', findings: [] };
+            },
+          },
+        }
+      );
+      assert(executorCalls === 1 && analyzerCalls === 1, 'Expected one inference attempt and one local analysis.');
+      assert(
+        result.ok &&
+          result.status === 'fallback' &&
+          result.inferenceSource === INFERENCE_SOURCES.RULE_ENGINE &&
+          result.fallbackReason === expectedReason &&
+          result.ruleAnalysis?.summary === 'Deterministic fallback.',
+        'Expected a deterministic result with the original failure reason.'
+      );
+      if (failure.customErrorData) {
+        assert(result.attemptedInferenceSource === INFERENCE_SOURCES.IN_CLOUD, 'Cloud HTTP source was lost.');
+        assert(result.attemptedModel === selectedModel, 'Attempted model was lost.');
+      } else {
+        assert(!result.attemptedInferenceSource && !result.attemptedModel, 'Timeout source was inferred without evidence.');
+      }
+    }));
+  }
+
+  cases.push(
+    await runAsyncCase('invalid AI response triggers deterministic fallback when ruleEngine is available', async () => {
+      let ruleEngineInvoked = false;
+      const service = createInvestigationService({
+        routeInference: async () => ({
+          ok: true,
+          status: 'success',
+          inferenceSource: INFERENCE_SOURCES.IN_CLOUD,
+          model: 'gemini-3.5-flash-lite',
+          durationMs: 42,
+          fallbackReason: 'on-device-unavailable-cloud-fallback',
+          text: 'Not valid JSON',
+        }),
+      });
+      const res = await service.investigateIncident(
+        {
+          mode: OPERATING_MODES.CLOUD_ASSISTED_AI,
+          cloudSnapshot,
+        },
+        {
+          consentHandler: async (_s, { contentFingerprint, consentChallenge }) =>
+            Object.freeze({ approved: true, contentFingerprint, consentChallenge }),
+          ruleEngine: {
+            async analyze() {
+              ruleEngineInvoked = true;
+              return { source: 'python_deterministic_rules', summary: 'Deterministic invalid-response fallback.', findings: [] };
+            },
+          },
+        }
+      );
+      assert(
+        ruleEngineInvoked &&
+          res.ok &&
+          res.status === 'fallback' &&
+          res.inferenceSource === INFERENCE_SOURCES.RULE_ENGINE &&
+          res.fallbackReason === 'prompts/malformed-report' &&
+          res.attemptedInferenceSource === INFERENCE_SOURCES.IN_CLOUD &&
+          res.attemptedModel === 'gemini-3.5-flash-lite' &&
+          res.report === null &&
+          res.ruleAnalysis?.summary === 'Deterministic invalid-response fallback.',
+        'Invalid AI response did not fall back deterministically.'
+      );
+    })
+  );
+
+  cases.push(
+    await runAsyncCase('cancelled invalid AI response does not trigger deterministic fallback', async () => {
+      let ruleEngineInvoked = false;
+      const controller = new AbortController();
+      const service = createInvestigationService({
+        routeInference: async () => {
+          controller.abort();
+          return {
+            ok: false,
+            status: 'cancelled',
+            inferenceSource: INFERENCE_SOURCES.NONE,
+            durationMs: 5,
+            fallbackReason: 'hybridRouter/aborted',
+            code: 'hybridRouter/aborted',
+            message: 'Cancelled.',
+            text: null,
+          };
+        },
+      });
+      const res = await service.investigateIncident(
+        {
+          mode: OPERATING_MODES.PRIVATE_AI,
+          incident: { incidentSummary: 'Test', evidence: TEST_EVIDENCE },
+        },
+        {
+          signal: controller.signal,
+          ruleEngine: {
+            async analyze() {
+              ruleEngineInvoked = true;
+              return { summary: 'Should not execute on cancellation.' };
+            },
+          },
+        }
+      );
+      assert(
+        !ruleEngineInvoked && !res.ok && res.status === 'cancelled',
+        'Cancellation triggered fallback unexpectedly.'
       );
     })
   );

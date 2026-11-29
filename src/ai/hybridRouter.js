@@ -11,6 +11,7 @@ import { initAppCheck } from './appCheck';
 import { DEFAULT_CLOUD_MODEL, DEFAULT_TIMEOUT_MS } from './cloudAI';
 import {
   buildCloudPayloadInvestigationPrompt,
+  INVESTIGATION_REPORT_RESPONSE_SCHEMA,
 } from './prompts.js';
 import { isVerifiedCloudSnapshot } from '../security/securityEngine.js';
 import {
@@ -33,7 +34,7 @@ export const INFERENCE_SOURCES = Object.freeze({
 });
 
 const HYBRID_AI_GLOBAL_KEY = Symbol.for('veiltrace.firebase.hybridAI');
-const CLOUD_EXECUTION_ENABLED = false;
+export const CLOUD_EXECUTION_ENABLED = true;
 const RAW_OR_CONFIDENTIAL_CLASSIFICATIONS = new Set([
   'raw',
   'confidential',
@@ -46,6 +47,16 @@ let registeredPrivacyFirewall = null;
 let registeredRuleEngine = null;
 let registeredConsentHandler = null;
 const consumedConsentReceipts = new WeakSet();
+const consumedConsentChallenges = new Set();
+let consentChallengeCounter = 0;
+
+function createConsentChallenge() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  consentChallengeCounter += 1;
+  return `consent-${Date.now()}-${consentChallengeCounter}-${Math.random().toString(36).slice(2)}`;
+}
 
 function getNowMs() {
   return typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -359,30 +370,42 @@ function containsSensitiveFieldsOrText(value) {
   return false;
 }
 
-/**
- * Strict fail-closed cloud authorization gate.
- * Prevents raw/confidential logs, missing consent, or missing privacy firewall
- * from ever reaching `InferenceMode.PREFER_ON_DEVICE` or any cloud-capable path.
- *
- * @param {object} snapshot
- * @param {object} options
- * @returns {Promise<{
- *   authorized: boolean,
- *   sanitizedPrompt?: string,
- *   cloudOptions?: object,
- *   outboundSnapshot?: object,
- *   code?: string,
- *   reason?: string
- * }>}
- */
-async function authorizeCloudCapableSnapshot(
+function buildEffectiveCloudGenerationConfig(callerConfig) {
+  const base =
+    callerConfig && typeof callerConfig === 'object' && !Array.isArray(callerConfig)
+      ? { ...callerConfig }
+      : {};
+
+  if (base.responseMimeType === undefined) {
+    base.responseMimeType = 'application/json';
+  }
+  if (base.responseSchema === undefined && base.responseJsonSchema === undefined) {
+    base.responseSchema = INVESTIGATION_REPORT_RESPONSE_SCHEMA;
+  }
+  if (
+    base.thinkingConfig?.thinkingLevel === undefined &&
+    base.thinkingConfig?.thinkingBudget === undefined
+  ) {
+    base.thinkingConfig = {
+      ...(base.thinkingConfig && typeof base.thinkingConfig === 'object'
+        ? base.thinkingConfig
+        : {}),
+      thinkingLevel: ThinkingLevel.LOW,
+    };
+  }
+
+  return base;
+}
+
+/** Build validated outbound content without creating consent or dispatching. */
+function prepareCloudOutbound(
   snapshot,
   options,
   originalFingerprint,
 ) {
   const captured = capturePayload(snapshot);
   const isTrustedSnapshot = isVerifiedCloudSnapshot(snapshot);
-  if (!captured || captured.fingerprint !== originalFingerprint) {
+  if (!captured || (originalFingerprint !== undefined && captured.fingerprint !== originalFingerprint)) {
     return {
       authorized: false,
       code: 'hybridRouter/payload-changed',
@@ -457,7 +480,12 @@ async function authorizeCloudCapableSnapshot(
       reason: 'Raw or confidential data is strictly prohibited from cloud-capable paths.',
     };
   }
-  if (typeof options.systemInstruction === 'string' && options.systemInstruction.trim()) {
+  if (
+    options.systemInstruction !== undefined &&
+    options.systemInstruction !== null &&
+    (typeof options.systemInstruction !== 'string' ||
+      options.systemInstruction.trim().length > 0)
+  ) {
     return {
       authorized: false,
       code: 'hybridRouter/untrusted-system-instruction',
@@ -484,6 +512,9 @@ async function authorizeCloudCapableSnapshot(
     };
   }
 
+  const effectiveGenerationConfig = buildEffectiveCloudGenerationConfig(
+    cloudConfig.value.generationConfig
+  );
   const outboundSnapshot = freezeDeep({
     prompt: sanitizedPrompt,
     model:
@@ -491,7 +522,7 @@ async function authorizeCloudCapableSnapshot(
       cloudConfig.value.model.trim()
         ? cloudConfig.value.model.trim()
         : DEFAULT_CLOUD_MODEL,
-    generationConfig: cloudConfig.value.generationConfig,
+    generationConfig: effectiveGenerationConfig,
   });
   const outbound = capturePayload(outboundSnapshot);
   if (!outbound) {
@@ -501,6 +532,22 @@ async function authorizeCloudCapableSnapshot(
       reason: 'Final cloud content could not be captured safely.',
     };
   }
+
+  return { outboundSnapshot, outbound, sanitizedPrompt };
+}
+
+/** Prepare the exact default cloud content for local review, without consent. */
+export function previewCloudOutbound(snapshot) {
+  const prepared = prepareCloudOutbound(snapshot, {});
+  return prepared.outboundSnapshot
+    ? { outboundSnapshot: prepared.outboundSnapshot }
+    : { message: prepared.reason };
+}
+
+async function authorizeCloudCapableSnapshot(snapshot, options, originalFingerprint) {
+  const prepared = prepareCloudOutbound(snapshot, options, originalFingerprint);
+  if (!prepared.outbound) return prepared;
+  const { outboundSnapshot, outbound, sanitizedPrompt } = prepared;
 
   const consentHandler =
     typeof options.consentHandler === 'function'
@@ -514,10 +561,12 @@ async function authorizeCloudCapableSnapshot(
     };
   }
 
+  const consentChallenge = createConsentChallenge();
   let receipt;
   try {
     receipt = await consentHandler(outboundSnapshot, {
       contentFingerprint: outbound.fingerprint,
+      consentChallenge,
     });
   } catch (error) {
     return {
@@ -534,9 +583,11 @@ async function authorizeCloudCapableSnapshot(
   if (
     !receiptSnapshot ||
     Object.keys(receiptSnapshot.value).sort().join(',') !==
-      'approved,contentFingerprint' ||
+      'approved,consentChallenge,contentFingerprint' ||
     !Object.isFrozen(receipt) ||
-    consumedConsentReceipts.has(receipt)
+    consumedConsentReceipts.has(receipt) ||
+    consumedConsentChallenges.has(consentChallenge) ||
+    receiptSnapshot.value.consentChallenge !== consentChallenge
   ) {
     return {
       authorized: false,
@@ -545,6 +596,7 @@ async function authorizeCloudCapableSnapshot(
     };
   }
   consumedConsentReceipts.add(receipt);
+  consumedConsentChallenges.add(consentChallenge);
   if (
     receiptSnapshot.value.approved !== true ||
     receiptSnapshot.value.contentFingerprint !== outbound.fingerprint
@@ -605,18 +657,7 @@ async function executePreferOnDeviceHybrid(sanitizedPrompt, options = {}) {
       ? options.model.trim()
       : DEFAULT_CLOUD_MODEL;
 
-  const userGenConfig = options.generationConfig
-    ? { ...options.generationConfig }
-    : {};
-  if (
-    userGenConfig.thinkingConfig?.thinkingLevel === undefined &&
-    userGenConfig.thinkingConfig?.thinkingBudget === undefined
-  ) {
-    userGenConfig.thinkingConfig = {
-      ...(userGenConfig.thinkingConfig ?? {}),
-      thinkingLevel: ThinkingLevel.LOW,
-    };
-  }
+  const userGenConfig = options.generationConfig ?? {};
 
   const generativeModel = getGenerativeModel(
     ai,
@@ -653,14 +694,22 @@ async function executePreferOnDeviceHybrid(sanitizedPrompt, options = {}) {
     throw err;
   }
 
+  const rawSource = result?.response?.inferenceSource;
   const actualSource =
-    result?.response?.inferenceSource ?? InferenceSource.IN_CLOUD;
+    rawSource === InferenceSource.ON_DEVICE ||
+    rawSource === InferenceSource.IN_CLOUD
+      ? rawSource
+      : INFERENCE_SOURCES.NONE;
 
   return {
     text,
     inferenceSource: actualSource,
     model:
-      actualSource === InferenceSource.ON_DEVICE ? 'gemini-nano' : selectedModel,
+      actualSource === InferenceSource.ON_DEVICE
+        ? 'gemini-nano'
+        : actualSource === InferenceSource.IN_CLOUD
+          ? selectedModel
+          : null,
   };
 }
 
@@ -681,6 +730,36 @@ function getHybridExecutionOptions(options, cloudOptions) {
   };
 }
 
+function isCancellationError(error, signal) {
+  return Boolean(
+    signal?.aborted ||
+      error?.name === 'AbortError' ||
+      error?.code === 'localAI/aborted' ||
+      error?.code === 'securityRuntime/cancelled' ||
+      error?.code === 'hybridRouter/aborted'
+  );
+}
+
+function buildCancelledResult(
+  selectedMode,
+  startedAt,
+  message,
+  includeRuleAnalysis = false
+) {
+  return {
+    ok: false,
+    status: 'cancelled',
+    selectedMode,
+    inferenceSource: INFERENCE_SOURCES.NONE,
+    durationMs: Math.round(getNowMs() - startedAt),
+    fallbackReason: 'hybridRouter/aborted',
+    code: 'hybridRouter/aborted',
+    message,
+    text: null,
+    ...(includeRuleAnalysis ? { ruleAnalysis: null } : {}),
+  };
+}
+
 async function runRuleBasedFallback(
   payload,
   selectedMode,
@@ -688,7 +767,21 @@ async function runRuleBasedFallback(
   startedAt,
   options
 ) {
+  const cancelledResult = () =>
+    buildCancelledResult(
+      selectedMode,
+      startedAt,
+      'Rule-based analysis was cancelled.',
+      true
+    );
+
+  // Prevent execution after cancellation.
+  if (options.signal?.aborted) {
+    return cancelledResult();
+  }
+
   const ruleEngine = getActiveRuleEngine(options.ruleEngine);
+
   if (!ruleEngine) {
     return {
       ok: false,
@@ -713,6 +806,11 @@ async function runRuleBasedFallback(
       ...(options.signal ? { signal: options.signal } : {}),
     });
 
+    // Discard late results after cancellation.
+    if (options.signal?.aborted) {
+      return cancelledResult();
+    }
+
     return {
       ok: true,
       status:
@@ -723,10 +821,17 @@ async function runRuleBasedFallback(
       inferenceSource: INFERENCE_SOURCES.RULE_ENGINE,
       durationMs: Math.round(getNowMs() - startedAt),
       fallbackReason,
-      text: typeof analysis?.summary === 'string' ? analysis.summary : null,
+      text: typeof analysis?.summary === 'string'
+        ? analysis.summary
+        : null,
       ruleAnalysis: analysis ?? null,
     };
   } catch (error) {
+    // Distinguish cancellation from execution failure.
+    if (isCancellationError(error, options.signal)) {
+      return cancelledResult();
+    }
+
     return {
       ok: false,
       status: 'error',
@@ -838,6 +943,14 @@ export async function routeInference(payload, options = {}) {
   }
 
   if (selectedMode === OPERATING_MODES.PRIVATE_AI) {
+    if (options.signal?.aborted) {
+      return buildCancelledResult(
+        selectedMode,
+        startedAt,
+        'Private AI inference was cancelled before dispatch.'
+      );
+    }
+
     try {
       const localResult = await generateLocalResponse(requestPayload.prompt, {
         onDownloadProgress: options.onDownloadProgress,
@@ -845,6 +958,14 @@ export async function routeInference(payload, options = {}) {
         initializeIfDownloadable: options.initializeIfDownloadable,
         signal: options.signal,
       });
+
+      if (options.signal?.aborted) {
+        return buildCancelledResult(
+          selectedMode,
+          startedAt,
+          'Private AI inference was cancelled. Late response discarded.'
+        );
+      }
 
       return {
         ok: true,
@@ -857,6 +978,14 @@ export async function routeInference(payload, options = {}) {
         text: localResult.text,
       };
     } catch (error) {
+      if (isCancellationError(error, options.signal)) {
+        return buildCancelledResult(
+          selectedMode,
+          startedAt,
+          'Private AI inference was cancelled.'
+        );
+      }
+
       const reason =
         typeof error?.code === 'string'
           ? error.code
@@ -891,11 +1020,26 @@ export async function routeInference(payload, options = {}) {
 
   // CLOUD_ASSISTED_AI: Enforce strict privacy gates BEFORE touching any
   // cloud-capable SDK path (accounting for @firebase/ai chromeAdapter fallback).
+  if (options.signal?.aborted) {
+    return buildCancelledResult(
+      selectedMode,
+      startedAt,
+      'Cloud-assisted inference was cancelled before authorization.'
+    );
+  }
+
   const authResult = await authorizeCloudCapableSnapshot(
     payload,
     options,
     initialPayload.fingerprint
   );
+  if (options.signal?.aborted) {
+    return buildCancelledResult(
+      selectedMode,
+      startedAt,
+      'Cloud-assisted inference was cancelled.'
+    );
+  }
   if (!authResult.authorized) {
     return {
       ok: false,
@@ -912,6 +1056,7 @@ export async function routeInference(payload, options = {}) {
 
   const developmentMockExecutorEnabled =
     import.meta.env.DEV &&
+    !import.meta.env.PROD &&
     options.allowMockCloudExecutorForTests === true &&
     typeof options.hybridExecutor === 'function';
   if (!CLOUD_EXECUTION_ENABLED && !developmentMockExecutorEnabled) {
@@ -932,6 +1077,14 @@ export async function routeInference(payload, options = {}) {
   const network = detectNetworkAvailability();
   if (!network.online) {
     const localAvailability = await detectLocalAIAvailability();
+    if (options.signal?.aborted) {
+      return buildCancelledResult(
+        selectedMode,
+        startedAt,
+        'Offline hybrid inference was cancelled.'
+      );
+    }
+
     if (localAvailability.canInfer) {
       try {
         const offlineLocal = await generateLocalResponse(
@@ -942,6 +1095,14 @@ export async function routeInference(payload, options = {}) {
             signal: options.signal,
           }
         );
+
+        if (options.signal?.aborted) {
+          return buildCancelledResult(
+            selectedMode,
+            startedAt,
+            'Offline hybrid inference was cancelled. Late response discarded.'
+          );
+        }
 
         return {
           ok: true,
@@ -954,6 +1115,13 @@ export async function routeInference(payload, options = {}) {
           text: offlineLocal.text,
         };
       } catch (error) {
+        if (isCancellationError(error, options.signal)) {
+          return buildCancelledResult(
+            selectedMode,
+            startedAt,
+            'Offline hybrid inference was cancelled.'
+          );
+        }
         const offlineReason =
           typeof error?.code === 'string' ? error.code : 'hybridRouter/offline';
         return runRuleBasedFallback(
@@ -976,8 +1144,16 @@ export async function routeInference(payload, options = {}) {
   }
 
   // All privacy gates passed and online: execute Firebase Hybrid SDK PREFER_ON_DEVICE.
+  if (options.signal?.aborted) {
+    return buildCancelledResult(
+      selectedMode,
+      startedAt,
+      'Hybrid inference was cancelled before dispatch.'
+    );
+  }
+
   const executor =
-    typeof options.hybridExecutor === 'function'
+    developmentMockExecutorEnabled
       ? options.hybridExecutor
       : executePreferOnDeviceHybrid;
   const hybridExecutionOptions = getHybridExecutionOptions(
@@ -990,7 +1166,34 @@ export async function routeInference(payload, options = {}) {
       authResult.sanitizedPrompt,
       hybridExecutionOptions
     );
-    const actualSource = hybridResult.inferenceSource;
+
+    // Discard late responses after cancellation.
+    if (options.signal?.aborted) {
+      return buildCancelledResult(
+        selectedMode,
+        startedAt,
+        'Hybrid inference was cancelled. Late response discarded.'
+      );
+    }
+
+    const actualSource = hybridResult?.inferenceSource;
+    if (
+      actualSource !== InferenceSource.ON_DEVICE &&
+      actualSource !== InferenceSource.IN_CLOUD
+    ) {
+      return {
+        ok: false,
+        status: 'unavailable',
+        selectedMode,
+        inferenceSource: INFERENCE_SOURCES.NONE,
+        model: null,
+        durationMs: Math.round(getNowMs() - startedAt),
+        fallbackReason: 'hybridRouter/inference-source-unavailable',
+        code: 'hybridRouter/inference-source-unavailable',
+        message: 'Hybrid SDK did not report a recognized inference source.',
+        text: null,
+      };
+    }
     const fallbackReason =
       actualSource === InferenceSource.IN_CLOUD
         ? 'on-device-unavailable-cloud-fallback'
@@ -1007,19 +1210,45 @@ export async function routeInference(payload, options = {}) {
       text: hybridResult.text,
     };
   } catch (error) {
-    const failureCode =
-      typeof error?.code === 'string'
-        ? error.code
-        : 'hybridRouter/inference-failed';
+    // Firebase uses AbortError for its own fetch deadline as well as cancellation.
+    const timedOut =
+      error?.name === 'TimeoutError' ||
+      (error?.name === 'AbortError' && error.message === 'Timeout has expired.');
+    if (options.signal?.aborted || (!timedOut && isCancellationError(error, options.signal))) {
+      return buildCancelledResult(
+        selectedMode,
+        startedAt,
+        'Hybrid inference was cancelled.'
+      );
+    }
+
+    const httpStatus = error?.customErrorData?.status;
+    const isCloudHttpFailure =
+      error?.code === 'fetch-error' &&
+      Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599;
+    const failureCode = isCloudHttpFailure
+      ? `fetch-error (HTTP ${httpStatus})`
+      : timedOut
+        ? 'hybridRouter/timeout'
+        : typeof error?.code === 'string'
+          ? error.code
+          : 'hybridRouter/inference-failed';
+    const attempt = isCloudHttpFailure
+      ? {
+          attemptedInferenceSource: INFERENCE_SOURCES.IN_CLOUD,
+          attemptedModel: authResult.outboundSnapshot.model,
+        }
+      : {};
 
     if (getActiveRuleEngine(options.ruleEngine)) {
-      return runRuleBasedFallback(
+      const fallback = await runRuleBasedFallback(
         requestPayload,
         selectedMode,
         failureCode,
         startedAt,
         options
       );
+      return fallback.status === 'cancelled' ? fallback : { ...fallback, ...attempt };
     }
 
     return {
@@ -1028,7 +1257,7 @@ export async function routeInference(payload, options = {}) {
       selectedMode,
       inferenceSource: INFERENCE_SOURCES.NONE,
       durationMs: Math.round(getNowMs() - startedAt),
-      fallbackReason: failureCode,
+      ...attempt,
       code: failureCode,
       message:
         typeof error?.message === 'string'

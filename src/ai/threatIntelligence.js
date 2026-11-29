@@ -22,7 +22,7 @@ function isBrowserOnline() {
   return typeof navigator === 'undefined' || navigator.onLine !== false;
 }
 
-function normalizeCveId(value) {
+export function normalizeCveId(value) {
   if (typeof value !== 'string') {
     return null;
   }
@@ -351,6 +351,9 @@ export function createThreatIntelligenceService(dependencies = {}) {
           fetchImpl(requestUrl, {
             method: 'GET',
             mode: 'cors',
+            credentials: 'omit',
+            redirect: 'error',
+            referrerPolicy: 'no-referrer',
             headers: { Accept: 'application/json' },
             signal: controller.signal,
           })
@@ -463,10 +466,17 @@ export function createThreatIntelligenceService(dependencies = {}) {
     }
   }
 
-  return { lookupCve };
+  function readCachedCve(input) {
+    const entry = cache.get(normalizeCveId(input));
+    return entry && entry.expiresAt > now() ? cloneResult(entry.result, 'cache') : null;
+  }
+
+  return { lookupCve, readCachedCve };
 }
 
 const defaultService = createThreatIntelligenceService();
 
 export const lookupCve = (...args) => defaultService.lookupCve(...args);
 export { NVD_CVE_ENDPOINT };
+
+export const readCachedCve = (input) => defaultService.readCachedCve(input);

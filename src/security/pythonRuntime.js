@@ -443,6 +443,10 @@ export function createPythonSecurityRuntime(options = {}) {
     )
   }
 
+  function screenReportText(texts, options = {}) {
+    return execute('screen_report_text', { texts }, options)
+  }
+
   function clearContext(contextTag, options = {}) {
     return execute('clear_context', { contextTag }, options)
   }
@@ -480,6 +484,7 @@ export function createPythonSecurityRuntime(options = {}) {
     detect,
     sanitizeEvent,
     sanitizeRecords,
+    screenReportText,
     buildCloudPayloadLocally,
     prepareCloudPayloadLocally,
     clearContext,

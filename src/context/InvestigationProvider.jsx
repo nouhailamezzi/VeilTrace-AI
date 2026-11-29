@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { securityEngine } from '../security/securityEngine.js'
+import { createSessionReport } from '../reports/reportModel'
 import InvestigationContext from './investigationContext'
 
 const EMPTY_ARRAY = Object.freeze([])
@@ -24,6 +25,8 @@ function InvestigationProvider({ children, engine = securityEngine }) {
   const [sourceFileMetadata, setSourceFileMetadata] = useState(null)
   const [analysisStatus, setAnalysisStatus] = useState('idle')
   const [analysisError, setAnalysisError] = useState(null)
+  const [reports, setReports] = useState(EMPTY_ARRAY)
+  const reportDataset = useRef(null)
   const requestSequence = useRef(0)
   const controllers = useRef(new Map())
 
@@ -46,6 +49,8 @@ function InvestigationProvider({ children, engine = securityEngine }) {
         signal?.addEventListener('abort', abortFromCaller, { once: true })
       }
 
+      reportDataset.current = null
+      setReports(EMPTY_ARRAY)
       controllers.current.set(requestId, controller)
       setSelectedSource(source)
       setAnalysisResult(null)
@@ -75,6 +80,11 @@ function InvestigationProvider({ children, engine = securityEngine }) {
         }
 
         if (result.ok) {
+          reportDataset.current = {
+            id: result.investigationId,
+            alerts: result.alerts,
+            saved: new WeakSet(),
+          }
           setAnalysisResult(result)
           setSourceFileMetadata(
             fileMetadata &&
@@ -123,6 +133,8 @@ function InvestigationProvider({ children, engine = securityEngine }) {
 
   const clearInvestigation = useCallback(async () => {
     const requestId = ++requestSequence.current
+    reportDataset.current = null
+    setReports(EMPTY_ARRAY)
     for (const controller of controllers.current.values()) {
       controller.abort()
     }
@@ -183,6 +195,20 @@ function InvestigationProvider({ children, engine = securityEngine }) {
     [analysisResult?.investigationId, engine],
   )
 
+  const saveCompletedReport = useCallback(({ datasetId, incidentId, signal, result }) => {
+    const dataset = reportDataset.current
+    if (!dataset || dataset.id !== datasetId || !signal || signal.aborted || dataset.saved.has(signal)) return
+    const incident = dataset.alerts.find((alert) => alert.alert_id === incidentId)
+    if (!incident) return
+    const report = createSessionReport(incident, result, `report-${crypto.randomUUID()}`, new Date().toISOString())
+    if (!report) return
+    dataset.saved.add(signal)
+    setReports((previous) => [report, ...previous])
+  }, [])
+
+  const clearReports = useCallback(() => setReports(EMPTY_ARRAY), [])
+  const screenReportText = useCallback((texts, signal) => engine.screenReportText(texts, signal), [engine])
+
   const value = useMemo(
     () => ({
       runtimeStatus,
@@ -210,6 +236,10 @@ function InvestigationProvider({ children, engine = securityEngine }) {
       analyzeLogText,
       cancelAnalysis,
       clearInvestigation,
+      reports,
+      saveCompletedReport,
+      clearReports,
+      screenReportText,
     }),
     [
       runtimeStatus,
@@ -226,6 +256,10 @@ function InvestigationProvider({ children, engine = securityEngine }) {
       analyzeLogText,
       cancelAnalysis,
       clearInvestigation,
+      reports,
+      saveCompletedReport,
+      clearReports,
+      screenReportText,
     ],
   )
 

@@ -1,6 +1,5 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
-import './ai/appCheck'
 import './index.css'
 import App from './App.jsx'
 
@@ -18,6 +17,9 @@ if (import.meta.env.DEV && !import.meta.env.PROD) {
   void import('./pages/IncidentsPageDevTest')
   void import('./pages/PrivacyFirewallPageDevTest')
   void import('./pages/InvestigatorPageDevTest')
+  void import('./pages/ThreatIntelligencePageDevTest')
+  void import('./pages/ReportsPageDevTest')
+  void import('./reports/reportExportDevTest')
 }
 
 createRoot(document.getElementById('root')).render(

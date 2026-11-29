@@ -1106,6 +1106,10 @@ export function createSecurityEngine(options = {}) {
     getAlerts,
     getStatistics,
     sanitizeSelectedRecords,
+    async screenReportText(texts, signal) {
+      const result = await runtime.screenReportText(texts, { signal })
+      return result?.safe === true
+    },
     prepareCloudPayloadLocally,
     previewCloudPayloadLocally,
     cancelInvestigation,

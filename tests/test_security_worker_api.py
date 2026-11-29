@@ -71,6 +71,20 @@ class SecurityWorkerApiTests(unittest.TestCase):
         self.assertEqual(result["summary"]["parserCases"], 3)
         self.assertEqual(result["summary"]["alertsProduced"], 5)
 
+    def test_report_text_screening_accepts_generic_security_summary(self):
+        result = send_request({
+            "operation": "screen_report_text",
+            "texts": ["Repeated authentication failures were observed."],
+        })
+        self.assertEqual(result, {"safe": True})
+
+    def test_report_text_screening_returns_only_safe_flag_for_sensitive_text(self):
+        result = send_request({
+            "operation": "screen_report_text",
+            "texts": ["Contact fixture@example.test about access from 192.0.2.42."],
+        })
+        self.assertEqual(result, {"safe": False})
+
     def test_parser_dispatch_returns_normalized_events(self):
         for parser_case in self.fixture["parser_cases"]:
             result = send_request(

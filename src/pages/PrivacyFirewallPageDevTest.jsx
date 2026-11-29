@@ -263,16 +263,16 @@ export async function runPrivacyFirewallDevTests() {
     const dialog = container.querySelector('dialog')
     const checkbox = dialog?.querySelector('input[type="checkbox"]')
     const approveButton = [...(dialog?.querySelectorAll('button') ?? [])].find(
-      (button) => button.textContent.includes('Approve this snapshot'),
+      (button) => button.textContent.includes('Confirm review'),
     )
     record(
       checks,
-      'Consent shows destination, purpose, exact final content and fingerprint without pre-approval',
+      'Local review shows the exact immutable payload without authorization controls',
       dialog?.open === true &&
-        dialog.textContent.includes('Google Gemini through Firebase AI Logic') &&
-        dialog.textContent.includes('Potential cloud-assisted analysis') &&
+        dialog.textContent.includes('Review on this device') &&
+        dialog.textContent.includes('Exact final outbound content') &&
         dialog.textContent.includes(snapshot.payload.rule_id) &&
-        dialog.textContent.includes('Content fingerprint') &&
+        !dialog.textContent.includes('Content fingerprint') &&
         checkbox?.checked === false &&
         approveButton?.disabled === true,
     )
@@ -289,7 +289,7 @@ export async function runPrivacyFirewallDevTests() {
       'Cancelling consent is reported as local-only',
       dialog?.open === false &&
         container.textContent.includes(
-          'Consent was cancelled. No content was transmitted.',
+          'Review cancelled. No content was transmitted.',
         ) &&
         outboundRequests === 0,
     )
@@ -328,24 +328,36 @@ export async function runPrivacyFirewallDevTests() {
     const approvalCheckbox = approvalDialog?.querySelector('input[type="checkbox"]')
     const approvalButton = [
       ...(approvalDialog?.querySelectorAll('button') ?? []),
-    ].find((button) => button.textContent.includes('Approve this snapshot'))
+    ].find((button) => button.textContent.includes('Confirm review'))
     await act(async () => {
       approvalCheckbox?.click()
     })
     await act(async () => {
       approvalButton?.click()
-      await new Promise((resolve) => setTimeout(resolve, 0))
     })
     record(
       checks,
-      'Explicit approval is consumed by the existing router, which keeps cloud execution blocked',
+      'Local approval records review without creating authorization or sending requests',
       approvalDialog?.open === false &&
-        container.textContent.includes(
-          'The router accepted the single-use consent receipt',
-        ) &&
-        container.textContent.includes('No inference request was made.') &&
-        container.textContent.includes('Cloud execution disabled') &&
+        container.textContent.includes('Review confirmed on this device.') &&
+        container.textContent.includes('Local review only') &&
         outboundRequests === 0,
+    )
+    await act(async () => {
+      currentReviewButton?.click()
+      await waitForConsentDialog(container)
+    })
+    const repeatedDialog = container.querySelector('dialog')
+    const repeatedCheckbox = repeatedDialog?.querySelector('input')
+    const repeatedButton = [...(repeatedDialog?.querySelectorAll('button') ?? [])]
+      .find((button) => button.textContent.includes('Confirm review'))
+    const freshReview = repeatedCheckbox?.checked === false && repeatedButton?.disabled === true
+    await act(async () => { repeatedCheckbox?.click() })
+    await act(async () => { repeatedButton?.click() })
+    record(
+      checks,
+      'Repeated local review requires a new confirmation and remains network-free',
+      freshReview && repeatedDialog?.open === false && outboundRequests === 0,
     )
   } finally {
     if (fetchDescriptor) {

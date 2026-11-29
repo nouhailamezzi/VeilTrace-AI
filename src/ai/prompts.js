@@ -54,6 +54,108 @@ const REPORT_TEMPLATE = Object.freeze({
   ],
 });
 
+/**
+ * Plain JSON-compatible SchemaRequest for Firebase AI Logic structured output
+ * (`responseMimeType: 'application/json'`). Kept plain (no Schema class
+ * instances) so it can be frozen, fingerprinted, and displayed in ConsentDialog.
+ */
+export const INVESTIGATION_REPORT_RESPONSE_SCHEMA = Object.freeze({
+  type: 'object',
+  properties: Object.freeze({
+    incidentSummary: Object.freeze({ type: 'string' }),
+    riskAssessment: Object.freeze({
+      type: 'object',
+      properties: Object.freeze({
+        level: Object.freeze({
+          type: 'string',
+          enum: Object.freeze(['critical', 'high', 'medium', 'low', 'unknown']),
+        }),
+        rationale: Object.freeze({ type: 'string' }),
+        evidenceReferences: Object.freeze({
+          type: 'array',
+          items: Object.freeze({ type: 'string' }),
+        }),
+      }),
+      required: Object.freeze(['level', 'rationale', 'evidenceReferences']),
+    }),
+    observedFacts: Object.freeze({
+      type: 'array',
+      items: Object.freeze({
+        type: 'object',
+        properties: Object.freeze({
+          statement: Object.freeze({ type: 'string' }),
+          evidenceReferences: Object.freeze({
+            type: 'array',
+            items: Object.freeze({ type: 'string' }),
+          }),
+        }),
+        required: Object.freeze(['statement', 'evidenceReferences']),
+      }),
+    }),
+    possibleExplanations: Object.freeze({
+      type: 'array',
+      items: Object.freeze({
+        type: 'object',
+        properties: Object.freeze({
+          hypothesis: Object.freeze({ type: 'string' }),
+          evidenceReferences: Object.freeze({
+            type: 'array',
+            items: Object.freeze({ type: 'string' }),
+          }),
+        }),
+        required: Object.freeze(['hypothesis', 'evidenceReferences']),
+      }),
+    }),
+    evidenceReferences: Object.freeze({
+      type: 'array',
+      items: Object.freeze({ type: 'string' }),
+    }),
+    relevantVulnerabilities: Object.freeze({
+      type: 'array',
+      items: Object.freeze({
+        type: 'object',
+        properties: Object.freeze({
+          cveId: Object.freeze({ type: 'string' }),
+          relevance: Object.freeze({ type: 'string' }),
+          evidenceReferences: Object.freeze({
+            type: 'array',
+            items: Object.freeze({ type: 'string' }),
+          }),
+        }),
+        required: Object.freeze(['cveId', 'relevance', 'evidenceReferences']),
+      }),
+    }),
+    recommendedDefensiveActions: Object.freeze({
+      type: 'array',
+      items: Object.freeze({
+        type: 'object',
+        properties: Object.freeze({
+          action: Object.freeze({ type: 'string' }),
+          evidenceReferences: Object.freeze({
+            type: 'array',
+            items: Object.freeze({ type: 'string' }),
+          }),
+        }),
+        required: Object.freeze(['action', 'evidenceReferences']),
+      }),
+    }),
+    limitationsAndUncertainty: Object.freeze({
+      type: 'array',
+      items: Object.freeze({ type: 'string' }),
+    }),
+  }),
+  required: Object.freeze([
+    'incidentSummary',
+    'riskAssessment',
+    'observedFacts',
+    'possibleExplanations',
+    'evidenceReferences',
+    'relevantVulnerabilities',
+    'recommendedDefensiveActions',
+    'limitationsAndUncertainty',
+  ]),
+});
+
 export class PromptValidationError extends Error {
   constructor(code, message) {
     super(message);

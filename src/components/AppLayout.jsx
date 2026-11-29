@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Outlet, useLocation } from 'react-router-dom'
 import Header from './Header'
+import OfflinePreparation from './OfflinePreparation'
 import Sidebar from './Sidebar'
 
 const PAGE_TITLES = {
@@ -47,6 +48,7 @@ function AppLayout() {
           onMenuClick={() => setIsNavOpen((open) => !open)}
         />
         <main className="page-content" id="main-content" tabIndex="-1">
+          <OfflinePreparation />
           <Outlet />
         </main>
       </div>

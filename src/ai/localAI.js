@@ -1,3 +1,4 @@
+import { initializeApp } from 'firebase/app';
 import {
   AIError,
   AIErrorCode,
@@ -8,7 +9,6 @@ import {
   InferenceSource,
 } from 'firebase/ai';
 import { app } from './firebase';
-import { initAppCheck } from './appCheck';
 
 /**
  * Default on-device session expectations aligned with @firebase/ai ChromeAdapter.
@@ -18,7 +18,7 @@ export const DEFAULT_ON_DEVICE_CREATE_OPTIONS = Object.freeze({
   expectedOutputs: [{ type: 'text', languages: ['en'] }],
 });
 
-const LOCAL_AI_GLOBAL_KEY = Symbol.for('veiltrace.firebase.localAI');
+const LOCAL_AI_APP_NAME = 'veiltrace-on-device';
 
 /**
  * Structured error thrown by VeilTrace on-device Gemini Nano inference helpers.
@@ -158,35 +158,6 @@ function normalizeLocalAIError(error, signal, availability = null) {
 }
 
 /**
- * Ensures App Check is initialized and returns the Firebase AI service instance
- * matching the project's App Check configuration (`useLimitedUseAppCheckTokens: true`).
- *
- * @returns {import('firebase/ai').AI}
- */
-function getHybridAIInstance() {
-  const appCheckInstance = initAppCheck();
-  if (!appCheckInstance) {
-    throw new LocalAIError(
-      'localAI/app-check-not-initialized',
-      'Firebase App Check must be initialized in a browser environment.'
-    );
-  }
-
-  const existing = globalThis[LOCAL_AI_GLOBAL_KEY];
-  if (existing && existing.app === app) {
-    return existing;
-  }
-
-  const ai = getAI(app, {
-    backend: new GoogleAIBackend(),
-    useLimitedUseAppCheckTokens: true,
-  });
-
-  globalThis[LOCAL_AI_GLOBAL_KEY] = ai;
-  return ai;
-}
-
-/**
  * Detects genuine on-device Gemini Nano capability using Chrome's Prompt API
  * (`LanguageModel.availability`) without simulating availability.
  *
@@ -308,7 +279,14 @@ export async function detectLocalAIAvailability(
  * @returns {import('firebase/ai').GenerativeModel}
  */
 function createLocalGenerativeModel(onDeviceParams = {}) {
-  const ai = getHybridAIInstance();
+  // AI Logic caches its authentication providers per Firebase app and backend.
+  // Use a separate app so the on-device client and the cloud client cannot share
+  // those providers regardless of which client is created first.
+  const localApp = initializeApp(app.options, {
+    name: LOCAL_AI_APP_NAME,
+    automaticDataCollectionEnabled: false,
+  });
+  const ai = getAI(localApp, { backend: new GoogleAIBackend() });
   const createOptions = {
     ...DEFAULT_ON_DEVICE_CREATE_OPTIONS,
     ...(onDeviceParams.createOptions ?? {}),

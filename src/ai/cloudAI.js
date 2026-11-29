@@ -2,7 +2,7 @@
  * Currently supported Gemini 3+ general-use model available under the
  * Gemini Developer API free tier (no billing required / Spark-compatible).
  */
-export const DEFAULT_CLOUD_MODEL = 'gemini-3.8-flash'
+export const DEFAULT_CLOUD_MODEL = 'gemini-3.5-flash-lite'
 
 export const DEFAULT_TIMEOUT_MS = 180_000
 
