@@ -29,7 +29,7 @@ function ReportDocument({ report, print = false }) {
   const severityColor = severity === 'critical' ? 'high' : severity
   const metadata = [
     ['Report ID', report.id], ['Created', report.createdAt],
-    ['Incident reference', incident.id], ['Severity', incident.severity], ['Detection rule', incident.detectionRule],
+    ['Incident reference', incident.id], [provenance.sectionSources ? 'Deterministic severity' : 'Severity', incident.severity], ['Detection rule', incident.detectionRule],
     ['Mode', provenance.mode], ['Actual inference source', reportSourceLabel(provenance.source)],
     ['Model', provenance.model], ['Duration (ms)', provenance.durationMs], ['Status', provenance.status],
     ['Fallback reason', provenance.fallbackReason],
@@ -43,11 +43,11 @@ function ReportDocument({ report, print = false }) {
         <h3>{available(incident.title)}</h3>
         {severity && <span className={`severity-label severity-${severityColor}`}>{severity}</span>}
       </div>
-      <p className="investigator-result-badge">{provenance.aiGenerated ? 'Validated AI report' : 'Not AI-generated'}</p>
+      <p className="investigator-result-badge">{provenance.sectionSources ? 'Python findings and Local AI Analysis' : provenance.aiGenerated ? 'Validated AI report' : 'Not AI-generated'}</p>
       <dl className="report-metadata">
         {metadata.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{available(value)}</dd></div>)}
       </dl>
-      <section><h4>Summary</h4><p>{available(report.summary)}</p></section>
+      <section><h4>{provenance.sectionSources ? 'Local AI Analysis ? Summary' : 'Summary'}</h4><p>{available(report.summary)}</p></section>
       {report.assessment && (
         <section>
           <h4>AI risk assessment · {available(report.assessment.level)}</h4>
@@ -55,14 +55,14 @@ function ReportDocument({ report, print = false }) {
         </section>
       )}
       <section>
-        <h4>{provenance.aiGenerated ? 'AI-reported observations' : 'Rule findings'}</h4>
+        <h4>{provenance.sectionSources ? 'Python-detected facts' : provenance.aiGenerated ? 'AI-reported observations' : 'Rule findings'}</h4>
         <ReportEntries entries={report.findings} />
       </section>
       {report.interpretations.length > 0 && (
         <section><h4>AI interpretations</h4><ReportEntries entries={report.interpretations} /></section>
       )}
       <section><h4>Evidence references</h4><p>{report.evidenceReferences.join(', ') || 'None reported.'}</p></section>
-      <section><h4>Recommendations</h4><ReportEntries entries={report.recommendations} /></section>
+      <section><h4>{provenance.sectionSources ? 'AI-generated recommendations' : 'Recommendations'}</h4><ReportEntries entries={report.recommendations} /></section>
       <section>
         <h4>Limitations</h4>
         {report.limitations.length ? <ul>{report.limitations.map((item, index) => <li key={index}>{item}</li>)}</ul> : <p>None reported.</p>}

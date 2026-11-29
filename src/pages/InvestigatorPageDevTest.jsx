@@ -25,6 +25,16 @@ function deferred() {
   return { promise, resolve }
 }
 
+function makeTriage(evidenceId) {
+  return JSON.stringify({
+    summary: 'Repeated attempts were observed.',
+    riskLevel: 'low',
+    explanation: 'The selected evidence shows repeated failure.',
+    recommendation: 'Review the local access policy.',
+    evidenceIds: [evidenceId],
+  })
+}
+
 function makeReport(evidenceId) {
   return JSON.stringify({
     incidentSummary: 'Synthetic repeated authentication failures.',
@@ -263,7 +273,7 @@ export async function runInvestigatorPageDevTests() {
         model: 'synthetic-on-device-model',
         durationMs: 12,
         fallbackReason: null,
-        text: makeReport(fixture.events[0].event_id),
+        text: makeTriage(fixture.events[0].event_id),
       }
     },
   })
@@ -356,17 +366,20 @@ export async function runInvestigatorPageDevTests() {
       'Private AI uses only its selected mode, preserves validated report and actual mock metadata',
       routeCalls.at(-1)?.options.mode === OPERATING_MODES.PRIVATE_AI &&
       routeCalls.at(-1)?.options.initializeIfDownloadable === false &&
-      container.textContent.includes('Schema and evidence validated') &&
+      container.textContent.includes('Validated on-device triage') &&
+      routeCalls.at(-1)?.payload.prompt.length <= 1_200 &&
+      !routeCalls.at(-1)?.payload.prompt.includes('LOCAL-SYNTHETIC-EVIDENCE') &&
       container.textContent.includes('synthetic-on-device-model') &&
       container.textContent.includes('12 ms'),
     )
     record(
       checks,
-      'Validated AI report shows assessment, evidence, recommendations, and uncertainty',
-      container.textContent.includes('Threat assessment') &&
+      'Private triage distinguishes Python facts, AI risk, evidence, and recommendation',
+      container.textContent.includes('Python-detected facts') &&
+      container.textContent.includes('Deterministic severity') &&
+      container.textContent.includes('AI risk level: low') &&
       container.textContent.includes('Evidence:') &&
-      container.textContent.includes('Recommendations') &&
-      container.textContent.includes('Limitations and uncertainty'),
+      container.textContent.includes('AI-generated recommendation'),
     )
 
     privateBehavior = 'invalid-response'
@@ -380,7 +393,7 @@ export async function runInvestigatorPageDevTests() {
       container.textContent.includes(
         'The response did not pass investigation report validation.',
       ) &&
-      !container.textContent.includes('Schema and evidence validated'),
+      !container.textContent.includes('Validated on-device triage'),
     )
 
     privateBehavior = 'unavailable'
@@ -419,7 +432,7 @@ export async function runInvestigatorPageDevTests() {
         model: 'cancelled-synthetic-model',
         durationMs: 2,
         fallbackReason: null,
-        text: makeReport(fixture.events[0].event_id),
+        text: makeTriage(fixture.events[0].event_id),
       })
       await new Promise((resolve) => setTimeout(resolve, 0))
     })
@@ -428,7 +441,7 @@ export async function runInvestigatorPageDevTests() {
       'Cancelled inference is not retained or rendered as a successful report',
       container.textContent.includes('Investigation cancelled') &&
       !container.textContent.includes('cancelled-synthetic-model') &&
-      !container.textContent.includes('Schema and evidence validated'),
+      !container.textContent.includes('Validated on-device triage'),
     )
 
     await act(async () => {
@@ -507,7 +520,7 @@ export async function runInvestigatorPageDevTests() {
         model: 'stale-synthetic-model',
         durationMs: 1,
         fallbackReason: null,
-        text: makeReport(fixture.events[0].event_id),
+        text: makeTriage(fixture.events[0].event_id),
       })
       await new Promise((resolve) => setTimeout(resolve, 0))
     })
@@ -517,7 +530,7 @@ export async function runInvestigatorPageDevTests() {
       staleSelectedFirst === true &&
       staleCalls.length === 1 &&
       !staleContainer.textContent.includes('stale-synthetic-model') &&
-      !staleContainer.textContent.includes('Schema and evidence validated'),
+      !staleContainer.textContent.includes('Validated on-device triage'),
     )
     let staleSelectedSecond = false
     await act(async () => {
