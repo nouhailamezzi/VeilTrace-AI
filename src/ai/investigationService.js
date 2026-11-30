@@ -6,11 +6,14 @@ import {
 import {
   buildPrivateInvestigationPrompt,
   CLOUD_SUMMARY_EVIDENCE_ID,
-  INVESTIGATION_REPORT_RESPONSE_SCHEMA,
+  PRIVATE_TRIAGE_SCHEMA,
+  parsePrivateTriage,
   parseInvestigationReport,
   PromptValidationError,
 } from './prompts.js';
 import { isVerifiedCloudSnapshot } from '../security/securityEngine.js';
+
+const PRIVATE_TIMEOUT_MS = 120_000;
 
 const MAX_INCIDENT_JSON_CHARS = 80_000;
 const MAX_VULNERABILITY_IDS = 10;
@@ -398,6 +401,7 @@ function normalizeOptions(options) {
  */
 export function createInvestigationService(dependencies = {}) {
   const route = dependencies.routeInference ?? routeInference;
+  let privateOperation;
 
   /**
    * @param {{
@@ -483,26 +487,63 @@ export function createInvestigationService(dependencies = {}) {
         });
       }
 
-      const evidenceIds = incident.evidence.map((entry) => entry.id);
-      return executeAndNormalize({
-        route,
-        mode,
-        payload: { ...incident, prompt },
+      if (privateOperation) {
+        return failureResult({
+          status: 'blocked', mode, code: 'localAI/busy',
+          message: 'Wait for the previous Private AI operation to finish cancelling.',
+        });
+      }
+      const evidenceIds = incident.evidence.slice(0, 5).map((entry) => entry.id);
+      const deadline = new AbortController();
+      const signal = normalizedOptions.signal
+        ? AbortSignal.any([normalizedOptions.signal, deadline.signal])
+        : deadline.signal;
+      const abortResult = () => {
+        const timedOut = deadline.signal.aborted;
+        return failureResult({
+          status: timedOut ? 'timeout' : 'cancelled', mode,
+          code: timedOut ? 'localAI/timeout' : 'localAI/aborted',
+          message: timedOut ? 'Private AI timed out. No report was saved.' : 'Private AI was cancelled.',
+          durationMs: Math.round(getNowMs() - startedAt),
+        });
+      };
+      if (signal.aborted) return abortResult();
+      const requestedTimeout = normalizedOptions.timeoutMs;
+      const timeout = Number.isFinite(requestedTimeout) && requestedTimeout > 0
+        ? Math.min(requestedTimeout, PRIVATE_TIMEOUT_MS)
+        : PRIVATE_TIMEOUT_MS;
+      const timer = setTimeout(() => deadline.abort(), timeout);
+      let onAbort;
+      const cancellation = new Promise((resolve) => {
+        onAbort = () => resolve(abortResult());
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+      const operation = executeAndNormalize({
+        route, mode, payload: { ...incident, prompt },
         routeOptions: makeRouteOptions(mode, {
           ...normalizedOptions,
+          signal,
+          ruleEngine: undefined,
           onDeviceParams: {
             ...normalizedOptions.onDeviceParams,
             promptOptions: {
               ...normalizedOptions.onDeviceParams?.promptOptions,
-              responseConstraint: INVESTIGATION_REPORT_RESPONSE_SCHEMA,
+              responseConstraint: PRIVATE_TRIAGE_SCHEMA,
             },
           },
         }),
-        evidenceIds,
-        approvedNvdIntelligence: [],
-        vulnerabilityIntelligence: [],
-        startedAt,
+        evidenceIds, approvedNvdIntelligence: [], vulnerabilityIntelligence: [], startedAt,
       });
+      privateOperation = operation;
+      const release = () => { if (privateOperation === operation) privateOperation = null; };
+      void operation.then(release, release);
+      try {
+        const result = await Promise.race([operation, cancellation]);
+        return signal.aborted ? abortResult() : result;
+      } finally {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+      }
     }
 
     if (!isVerifiedCloudSnapshot(normalized.cloudSnapshot)) {
@@ -591,6 +632,14 @@ async function executeAndNormalize({
   }
   const metadata = metadataFromRoute(routeResult, mode, totalDurationMs);
   if (!routeResult?.ok) {
+    if (mode === OPERATING_MODES.PRIVATE_AI && routeResult?.code === 'localAI/inference-failed' &&
+        routeResult.message === 'The response exceeded output limits and was truncated.') {
+      return failureResult({
+        status: 'output_limit', mode, code: 'localAI/output-limit',
+        message: 'Chrome reached the local output limit. No report was saved.',
+        durationMs: metadata.durationMs,
+      });
+    }
     return {
       ...failureResult({
         status:
@@ -685,6 +734,33 @@ async function executeAndNormalize({
       fallbackReason: metadata.fallbackReason,
       vulnerabilityIntelligence,
     });
+  }
+
+  if (mode === OPERATING_MODES.PRIVATE_AI) {
+    try {
+      const triage = parsePrivateTriage(routeResult.text, evidenceIds);
+      const references = triage.evidenceIds;
+      return {
+        ok: true, ...metadata, triage, ruleAnalysis: null, vulnerabilityIntelligence: [],
+        report: {
+          incidentSummary: triage.summary,
+          riskAssessment: { level: triage.riskLevel, rationale: triage.explanation, evidenceReferences: references },
+          observedFacts: [],
+          possibleExplanations: [],
+          evidenceReferences: references,
+          relevantVulnerabilities: [],
+          recommendedDefensiveActions: [{ action: triage.recommendation, evidenceReferences: references }],
+          limitationsAndUncertainty: ['The AI assessment is limited to the selected evidence.'],
+        },
+      };
+    } catch (error) {
+      return failureResult({
+        status: 'invalid_response', mode,
+        code: error instanceof PromptValidationError ? error.code : 'prompts/malformed-report',
+        message: 'Private AI did not return a valid triage. No report was saved.',
+        inferenceSource: metadata.inferenceSource, durationMs: metadata.durationMs,
+      });
+    }
   }
 
   let report;

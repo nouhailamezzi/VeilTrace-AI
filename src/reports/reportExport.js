@@ -1,4 +1,4 @@
-import { reportSourceLabel } from './reportModel'
+import { LOCAL_TRIAGE_SECTION_SOURCES, reportSourceLabel } from './reportModel'
 import { OPERATING_MODES, INFERENCE_SOURCES } from '../ai/investigationService'
 
 const blocked = 'Shareable export is unavailable because the local privacy check could not establish that this report is safe to share.'
@@ -81,6 +81,8 @@ function project(record) {
         attemptedModel: safeText(p.attemptedModel),
         status: ['success', 'fallback'].includes(p.status) ? p.status : null,
         aiGenerated: p.aiGenerated === true,
+        ...(p.sectionSources && p.mode === OPERATING_MODES.PRIVATE_AI && p.source === INFERENCE_SOURCES.ON_DEVICE
+          ? { sectionSources: LOCAL_TRIAGE_SECTION_SOURCES } : {}),
       },
       summary: safeText(record.summary),
       assessment: record.assessment && {
@@ -123,14 +125,14 @@ function toMarkdown(data) {
   return [
     '# VeilTrace AI — Investigation report',
     `## ${md(incident.title)}`,
-    `- Report ID · ${md(data.id)}\n- Created · ${md(data.createdAt)}\n- Incident reference · ${md(incident.id)}\n- Severity · ${md(incident.severity)}\n- Detection rule · ${md(incident.detectionRule)}`,
-    `## Investigation provenance\n\n${provenance.aiGenerated ? 'Validated AI report' : '**Not AI-generated**'}\n\n- Mode · ${md(provenance.mode)}\n- Source · ${md(reportSourceLabel(provenance.source))}\n- Model · ${md(provenance.model)}\n- Duration (ms) · ${md(provenance.durationMs)}\n- Status · ${md(provenance.status)}\n- Fallback reason · ${md(provenance.fallbackReason)}\n- Attempted source · ${md(reportSourceLabel(provenance.attemptedInferenceSource))}\n- Attempted model · ${md(provenance.attemptedModel)}`,
-    `## Summary\n\n${md(data.summary)}`,
+    `- Report ID · ${md(data.id)}\n- Created · ${md(data.createdAt)}\n- Incident reference · ${md(incident.id)}\n- ${provenance.sectionSources ? 'Deterministic severity' : 'Severity'} · ${md(incident.severity)}\n- Detection rule · ${md(incident.detectionRule)}`,
+    `## Investigation provenance\n\n${provenance.sectionSources ? 'Python findings and Local AI Analysis' : provenance.aiGenerated ? 'Validated AI report' : '**Not AI-generated**'}\n\n- Mode · ${md(provenance.mode)}\n- Source · ${md(reportSourceLabel(provenance.source))}\n- Model · ${md(provenance.model)}\n- Duration (ms) · ${md(provenance.durationMs)}\n- Status · ${md(provenance.status)}\n- Fallback reason · ${md(provenance.fallbackReason)}\n- Attempted source · ${md(reportSourceLabel(provenance.attemptedInferenceSource))}\n- Attempted model · ${md(provenance.attemptedModel)}`,
+    `## ${provenance.sectionSources ? 'Local AI Analysis - Summary' : 'Summary'}\n\n${md(data.summary)}`,
     ...(assessment ? [`## AI risk assessment\n\n${md(assessment.level)} · ${md(assessment.text)}${mdRefs(assessment.evidenceReferences)}`] : []),
-    `## ${provenance.aiGenerated ? 'AI-reported observations' : 'Rule findings'}\n\n${bullets(data.findings)}`,
+    `## ${provenance.sectionSources ? 'Python-detected facts' : provenance.aiGenerated ? 'AI-reported observations' : 'Rule findings'}\n\n${bullets(data.findings)}`,
     ...(data.interpretations.length ? [`## AI interpretations\n\n${bullets(data.interpretations)}`] : []),
     `## Evidence references\n\n${data.evidenceReferences.map(md).join(', ') || 'None reported.'}`,
-    `## Recommendations\n\n${bullets(data.recommendations)}`,
+    `## ${provenance.sectionSources ? 'AI-generated recommendations' : 'Recommendations'}\n\n${bullets(data.recommendations)}`,
     `## Limitations\n\n${data.limitations.map((line) => `- ${md(line)}`).join('\n') || 'None reported.'}`,
     ...(data.referencedCves.length ? [`## Referenced CVEs\n\n${bullets(data.referencedCves.map((item) => ({ ...item, title: item.cveId })))}`] : []),
     ...(data.nvdIntelligence.length ? [`## Approved NVD intelligence\n\n${data.nvdIntelligence.map((item) => `- ${md(item.cveId)} · ${md(item.source === 'cache' ? 'Local cache' : 'Live NVD')} · Retrieved ${md(item.retrievedAt)} · CVSS ${md(item.score)} (version ${md(item.version)}, ${md(item.severity)})`).join('\n')}`] : []),

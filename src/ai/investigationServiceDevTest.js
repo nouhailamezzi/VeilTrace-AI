@@ -1,3 +1,5 @@
+import { createSessionReport } from '../reports/reportModel.js';
+import { prepareReportExport } from '../reports/reportExport.js';
 import { AIError } from 'firebase/ai';
 import { routeInference } from './hybridRouter.js';
 import { createThreatIntelligenceService } from './threatIntelligence.js';
@@ -59,6 +61,16 @@ function makeReport({ evidenceId = 'E-1', cveId = null } = {}) {
     limitationsAndUncertainty: [
       'The assessment is limited to the supplied evidence.',
     ],
+  });
+}
+
+function makeTriage(evidenceId = 'E-1') {
+  return JSON.stringify({
+    summary: 'Authentication failed.',
+    riskLevel: 'low',
+    explanation: 'One failed attempt is visible.',
+    recommendation: 'Review the relevant access records.',
+    evidenceIds: [evidenceId],
   });
 }
 
@@ -169,7 +181,7 @@ export async function runInvestigationServiceDevTest() {
         routeInference: async (payload, options) => {
           observed.payload = payload;
           observed.options = options;
-          return routeSuccess(makeReport());
+          return routeSuccess(makeTriage());
         },
       });
       const result = await service.investigateIncident(
@@ -191,7 +203,7 @@ export async function runInvestigationServiceDevTest() {
         result.model === 'mock-on-device-model' && result.durationMs === 42,
         'Mocked inference metadata was not preserved.'
       );
-      assert(result.report?.observedFacts[0].evidenceReferences[0] === 'E-1', 'Report did not validate.');
+      assert(result.report?.riskAssessment.evidenceReferences[0] === 'E-1', 'Report did not validate.');
       assert(observed.options.mode === OPERATING_MODES.PRIVATE_AI, 'Private mode was not routed.');
       assert(
         observed.options.initializeIfDownloadable === false,
@@ -424,7 +436,7 @@ export async function runInvestigationServiceDevTest() {
     await runAsyncCase('unsupported evidence references are rejected', async () => {
       const service = createInvestigationService({
         routeInference: async () =>
-          routeSuccess(makeReport({ evidenceId: 'E-UNKNOWN' })),
+          routeSuccess(makeTriage('E-UNKNOWN')),
       });
       const result = await service.investigateIncident({
         mode: OPERATING_MODES.PRIVATE_AI,
@@ -607,7 +619,7 @@ export async function runInvestigationServiceDevTest() {
           inferenceSource: INFERENCE_SOURCES.ON_DEVICE,
           model: 'mock-on-device-model',
           durationMs: 12,
-          text: makeReport({ evidenceId: 'E-999' }),
+          text: makeTriage('E-999'),
         }),
       });
       const badRefRes = await badRefService.investigateIncident({
@@ -756,6 +768,57 @@ export async function runInvestigationServiceDevTest() {
       );
     })
   );
+
+  cases.push(await runAsyncCase('Private deadline aborts the SDK signal and rejects overlap and late completion', async () => {
+    let pending;
+    let signal;
+    let calls = 0;
+    const service = createInvestigationService({
+      routeInference: (_payload, options) => {
+        calls++;
+        signal = options.signal;
+        return new Promise((resolve) => { pending = resolve; });
+      },
+    });
+    const request = {
+      mode: OPERATING_MODES.PRIVATE_AI,
+      incident: { incidentSummary: 'Synthetic incident', evidence: TEST_EVIDENCE },
+    };
+    const result = await service.investigateIncident(request, { timeoutMs: 20 });
+    assert(result.status === 'timeout' && signal.aborted && result.report === null, 'Deadline failed closed.');
+    assert((await service.investigateIncident(request)).code === 'localAI/busy' && calls === 1, 'Overlap was allowed.');
+    pending(routeSuccess(makeTriage()));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const second = service.investigateIncident(request);
+    pending({
+      ok: false, status: 'unavailable', code: 'localAI/inference-failed',
+      message: 'The response exceeded output limits and was truncated.',
+    });
+    assert((await second).status === 'output_limit', 'Output limit lost its terminal state.');
+    assert(result.report === null, 'A late report modified the timed-out result.');
+  }));
+
+  cases.push(await runAsyncCase('Private report and both exports keep Python and AI provenance', async () => {
+    const service = createInvestigationService({ routeInference: async () => routeSuccess(makeTriage()) });
+    const result = await service.investigateIncident({
+      mode: OPERATING_MODES.PRIVATE_AI,
+      incident: { incidentSummary: 'Synthetic incident', evidence: TEST_EVIDENCE },
+    });
+    const report = createSessionReport({
+      alert_id: 'alert-demo', rule_id: 'R01', rule_name: 'Synthetic rule',
+      severity: 'medium', description: 'Python detector identified repeated failures.',
+    }, result, 'report-12345678-1234-1234-1234-123456789012', '2026-11-30T00:00:00Z');
+    const exported = await prepareReportExport(report, {
+      datasetRecords: [{}], scanText: async () => true,
+    });
+    const json = JSON.parse(exported.json);
+    assert(json.incident.severity === 'medium' && json.assessment.level === 'low', 'Severity and AI risk were conflated.');
+    assert(json.provenance.sectionSources.findings === 'python_deterministic_rules' &&
+      json.provenance.sectionSources.recommendations === 'on_device_ai', 'JSON provenance was lost.');
+    assert(exported.markdown.includes('Python-detected facts') &&
+      exported.markdown.includes('AI-generated recommendations') &&
+      json.referencedCves.length === 0, 'Markdown provenance or CVE constraints were lost.');
+  }));
 
   await snapshotContext.dispose();
   const passed = cases.filter((test) => test.passed).length;

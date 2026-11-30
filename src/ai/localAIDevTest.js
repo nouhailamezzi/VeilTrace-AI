@@ -1,5 +1,5 @@
 import { investigateIncident, OPERATING_MODES } from './investigationService.js';
-import { INVESTIGATION_REPORT_RESPONSE_SCHEMA } from './prompts.js';
+import { PRIVATE_TRIAGE_SCHEMA } from './prompts.js';
 import {
   detectLocalAIAvailability,
   generateLocalResponse,
@@ -148,6 +148,8 @@ export async function runLocalAINetworkIsolationTest() {
   const existingAppCheck = window[appCheckKey];
   let fixtureResponse = 'Simulated Prompt API response.';
   let observedConstraint;
+  let nativeSignal;
+  let waitForAbort = false;
   let availability = 'available';
   let promptCalls = 0;
 
@@ -159,6 +161,12 @@ export async function runLocalAINetworkIsolationTest() {
         prompt: async (_messages, options) => {
           observedConstraint = options.responseConstraint;
           promptCalls += 1;
+          if (waitForAbort) {
+            nativeSignal = options.signal;
+            return new Promise((_resolve, reject) => {
+              nativeSignal.addEventListener('abort', () => reject(new DOMException('Cancelled', 'AbortError')), { once: true });
+            });
+          }
           return fixtureResponse;
         },
       }),
@@ -185,40 +193,33 @@ export async function runLocalAINetworkIsolationTest() {
       },
     };
     const validReport = {
-      incidentSummary: 'A login failed.',
-      riskAssessment: { level: 'low', rationale: 'One failure.', evidenceReferences: ['E-1'] },
-      observedFacts: [{ statement: 'One login failed.', evidenceReferences: ['E-1'] }],
-      possibleExplanations: [],
-      evidenceReferences: ['E-1'],
-      relevantVulnerabilities: [],
-      recommendedDefensiveActions: [],
-      limitationsAndUncertainty: ['No other evidence supplied.'],
+      summary: 'A login failed.',
+      riskLevel: 'low',
+      explanation: 'One failure is visible.',
+      recommendation: 'Review the account logs.',
+      evidenceIds: ['E-1'],
     };
     fixtureResponse = JSON.stringify(validReport);
     const structured = await investigateIncident(request);
     checks.push({
       name: 'Private Investigator forwards the full response constraint through the installed Firebase SDK',
-      passed: observedConstraint === INVESTIGATION_REPORT_RESPONSE_SCHEMA &&
-        observedConstraint.required.length === 8 && structured.ok &&
+      passed: observedConstraint === PRIVATE_TRIAGE_SCHEMA &&
+        observedConstraint.required.length === 5 && structured.ok &&
         structured.inferenceSource === 'on_device' &&
         structured.report?.evidenceReferences[0] === 'E-1',
     });
 
     const missingField = { ...validReport };
-    delete missingField.limitationsAndUncertainty;
+    delete missingField.explanation;
     for (const [name, response] of [
       ['malformed JSON', '{invalid'],
+      ['truncated JSON', JSON.stringify(validReport).slice(0, -1)],
       ['missing field', JSON.stringify(missingField)],
-      ['invalid field type', JSON.stringify({ ...validReport, incidentSummary: 42 })],
-      ['fabricated evidence ID', JSON.stringify({ ...validReport, evidenceReferences: ['E-999'] })],
-      ['unsupported CVE', JSON.stringify({
-        ...validReport,
-        relevantVulnerabilities: [{
-          cveId: 'CVE-2024-12345',
-          relevance: 'Synthetic unapproved association.',
-          evidenceReferences: ['E-1'],
-        }],
-      })],
+      ['invalid field type', JSON.stringify({ ...validReport, summary: 42 })],
+      ['excessive field length', JSON.stringify({ ...validReport, summary: 'x'.repeat(161) })],
+      ['fabricated evidence ID', JSON.stringify({ ...validReport, evidenceIds: ['E-999'] })],
+      ['duplicate evidence ID', JSON.stringify({ ...validReport, evidenceIds: ['E-1', 'E-1'] })],
+      ['unsupported CVE', JSON.stringify({ ...validReport, explanation: 'CVE-2024-12345' })],
     ]) {
       fixtureResponse = response;
       const rejected = await investigateIncident(request);
@@ -228,6 +229,13 @@ export async function runLocalAINetworkIsolationTest() {
           rejected.inferenceSource === 'on_device' && window[appCheckKey] === existingAppCheck,
       });
     }
+    waitForAbort = true;
+    const timedOut = await investigateIncident(request, { timeoutMs: 40 });
+    checks.push({
+      name: 'Private deadline reaches the Prompt API through the installed SDK',
+      passed: timedOut.status === 'timeout' && nativeSignal?.aborted === true && timedOut.report === null,
+    });
+    waitForAbort = false;
     const callsBeforeUnavailable = promptCalls;
 
     availability = 'unavailable';

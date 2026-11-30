@@ -18,6 +18,14 @@ function entry(value, key, refs = value?.evidenceReferences) {
   return { text: text(value?.[key]), evidenceReferences: strings(refs) }
 }
 
+export const LOCAL_TRIAGE_SECTION_SOURCES = Object.freeze({
+  incident: 'python_deterministic_rules',
+  findings: 'python_deterministic_rules',
+  summary: 'on_device_ai',
+  assessment: 'on_device_ai',
+  recommendations: 'on_device_ai',
+});
+
 export function createSessionReport(incident, result, id, createdAt) {
   if (!result?.ok || !Object.values(OPERATING_MODES).includes(result.selectedMode)) return null
 
@@ -26,6 +34,7 @@ export function createSessionReport(incident, result, id, createdAt) {
     result.inferenceSource === INFERENCE_SOURCES.IN_CLOUD
   const rule = result.ruleAnalysis
   const ai = result.report
+  const localTriage = result.inferenceSource === INFERENCE_SOURCES.ON_DEVICE && result.triage != null
   if (deterministic) {
     if (!['success', 'fallback'].includes(result.status) ||
         rule?.source !== 'python_deterministic_rules' || !text(rule.summary) ||
@@ -55,6 +64,7 @@ export function createSessionReport(incident, result, id, createdAt) {
       attemptedModel: text(result.attemptedModel),
       status: result.status,
       aiGenerated: !deterministic,
+      ...(localTriage ? { sectionSources: LOCAL_TRIAGE_SECTION_SOURCES } : {}),
     },
     summary: deterministic ? rule.summary : ai.incidentSummary,
     assessment: deterministic ? null : {
@@ -66,7 +76,9 @@ export function createSessionReport(incident, result, id, createdAt) {
           title: text(finding.rule_name),
           ...entry(finding, 'description', finding.evidence_event_ids),
         }))
-      : ai.observedFacts.map((fact) => entry(fact, 'statement')),
+      : localTriage
+        ? [{ title: text(incident.rule_name), ...entry(incident, 'description') }]
+        : ai.observedFacts.map((fact) => entry(fact, 'statement')),
     interpretations: deterministic ? [] : ai.possibleExplanations.map((item) => entry(item, 'hypothesis')),
     evidenceReferences: strings(deterministic
       ? [...list(incident.evidence_event_ids), ...list(rule.evidenceEventIds)]

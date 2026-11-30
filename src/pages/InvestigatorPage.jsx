@@ -194,7 +194,7 @@ function ReportSection({ title, children }) {
   )
 }
 
-function InvestigationReport({ result }) {
+function InvestigationReport({ result, incident }) {
   if (result.inferenceSource === INFERENCE_SOURCES.RULE_ENGINE) {
     const findings = result.ruleAnalysis?.findings ?? result.ruleAnalysis?.alerts ?? []
     return (
@@ -238,6 +238,31 @@ function InvestigationReport({ result }) {
   }
 
   const report = result.report
+  if (result.triage) {
+    const triage = result.triage
+    return (
+      <section className="panel investigator-result" data-investigation-outcome="validated-ai" aria-labelledby="investigator-result-title">
+        <div className="panel-heading">
+          <h3 id="investigator-result-title">Local AI Analysis</h3>
+          <span className="investigator-result-badge">Validated on-device triage</span>
+        </div>
+        <InferenceMetadata result={result} />
+        <ReportSection title="Python-detected facts">
+          <p>Deterministic severity: {incident?.severity}</p>
+          <p>{incident?.description}</p>
+        </ReportSection>
+        <ReportSection title="AI-generated assessment">
+          <p>{triage.summary}</p>
+          <p>AI risk level: {triage.riskLevel}</p>
+          <p>{triage.explanation}</p>
+          <EvidenceReferences references={triage.evidenceIds} />
+        </ReportSection>
+        <ReportSection title="AI-generated recommendation">
+          <p>{triage.recommendation}</p>
+        </ReportSection>
+      </section>
+    )
+  }
   return (
     <section className="panel investigator-result" data-investigation-outcome="validated-ai" aria-labelledby="investigator-result-title">
       <div className="panel-heading">
@@ -331,13 +356,13 @@ function EvidenceReferences({ references }) {
   )
 }
 
-function InvestigationOutcome({ result }) {
+function InvestigationOutcome({ result, incident }) {
   if (!result) {
     return null
   }
   if (result.ok) {
     if (result.report || result.inferenceSource === INFERENCE_SOURCES.RULE_ENGINE) {
-      return <InvestigationReport result={result} />
+      return <InvestigationReport result={result} incident={incident} />
     }
     return (
       <div className="investigator-message investigator-message-warning" data-investigation-outcome="error" role="status">
@@ -352,9 +377,13 @@ function InvestigationOutcome({ result }) {
   }
 
   const message =
-    result.status === 'cancelled'
-      ? 'Investigation cancelled. The result was not retained.'
-      : result.status === 'blocked'
+    result.status === 'timeout'
+      ? 'Private AI timed out.'
+      : result.status === 'output_limit'
+        ? 'Private AI output limit reached.'
+        : result.status === 'cancelled'
+          ? 'Investigation cancelled. The result was not retained.'
+          : result.status === 'blocked'
         ? 'The router blocked execution. No cloud inference request was made.'
         : result.status === 'unavailable'
           ? 'The selected inference source is unavailable.'
@@ -689,7 +718,8 @@ function InvestigatorPage({
   }
 
   async function handleRunInvestigation() {
-    if (!canRun || !selectedIncident || !activeInvestigationId) {
+    if (!canRun || !selectedIncident || !activeInvestigationId ||
+        (mode === OPERATING_MODES.PRIVATE_AI && activeRequest.current)) {
       return
     }
 
@@ -728,10 +758,18 @@ function InvestigatorPage({
         request = {
           mode,
           incident: {
-            incidentSummary,
-            evidence: timeline.map(({ evidenceId, event }) => ({
+            incidentSummary: [
+              selectedIncident.rule_id, selectedIncident.rule_name,
+              selectedIncident.severity, selectedIncident.source, `${timeline.length} evidence events`,
+            ].join(' | '),
+            evidence: timeline.slice(0, 5).map(({ evidenceId, event }) => ({
               id: evidenceId,
-              content: JSON.stringify(event),
+              content: [
+                event.event_type, event.status,
+                event.metadata?.relative_time?.elapsed_seconds == null
+                  ? null
+                  : `elapsed=${event.metadata.relative_time.elapsed_seconds}s`,
+              ].filter(Boolean).join(' | '),
             })),
           },
         }
@@ -1209,7 +1247,7 @@ function InvestigatorPage({
           {activeRunState.stage ?? 'Investigation in progress'}
         </div>
       )}
-      <InvestigationOutcome result={runResult} />
+      <InvestigationOutcome result={runResult} incident={selectedIncident} />
 
       {consentRequest && (
         <ConsentDialog
