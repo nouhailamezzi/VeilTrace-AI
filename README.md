@@ -54,18 +54,18 @@ flowchart LR
     Privacy --> Firewall["Privacy Firewall · local review"]
     Privacy --> Consent["AI Investigator · fresh exact consent"]
     Detect --> Private["Private AI · ONLY_ON_DEVICE"]
-    Private --> Nano["Supported on-device path · Gemini Nano 4"]
+    Private --> Nano["Compatible on-device model"]
     Consent --> Hybrid["Firebase AI Logic SDK · PREFER_ON_DEVICE"]
     Hybrid --> Nano
     Nano --> Validate["Local report and evidence validation"]
-    Essential --> Reports["Reports · screened JSON and Markdown exports"]
+    Essential --> Reports["Reports · screened JSON, Markdown, and print-to-PDF"]
     Validate --> Reports
   end
   Hybrid -->|"Cloud fallback with limited-use App Check"| Cloud["Gemini 3.5 Flash-Lite"]
   Cloud -->|"Structured JSON"| Validate
 ```
 
-The hosted test verified the cloud path. The diagram also shows the supported on-device path, where genuine Gemini Nano 4 execution remains unverified.
+Private AI projects up to five evidence records into a compact prompt. It validates the summary, risk level, explanation, recommendation, and one to three distinct references to supplied evidence. Cancellation and the 120-second deadline discard late results. Reports distinguish deterministic Python incident facts and severity from AI-generated triage. Shareable exports use report-local evidence aliases.
 
 ## Privacy and security
 
@@ -111,8 +111,8 @@ See [Firebase AI Logic setup](https://firebase.google.com/docs/ai-logic/get-star
 1. Open **Import Logs**, choose **Prepare engine** if prompted, then **Load synthetic demo**. The five fictional OpenSSH events run through the real parser and detector.
 2. Open **Incidents** and select the medium-severity repeated failed-login finding. Inspect its five resolved evidence references.
 3. Open **Privacy Firewall** to compare original and sanitized evidence, review privacy statistics, and inspect the exact potential request. **Confirm review** records a local review.
-4. Open **AI Investigator**. Run **Essential Security** for deterministic analysis, or choose **Cloud-assisted AI → Review sanitized cloud request**. Approve only after inspecting the new unchecked consent dialog and exact outbound content.
-5. Use **Threat Intelligence** to review and separately approve an NVD request for a public CVE ID. Open **Reports**, choose **Prepare export preview**, and review the JSON or Markdown before saving.
+4. Open **AI Investigator**. Choose **Private AI** for compact on-device triage on a compatible PC, **Essential Security** for deterministic analysis, or **Cloud-assisted AI → Review sanitized cloud request**. Approve only after inspecting the new unchecked consent dialog and exact outbound content.
+5. Use **Threat Intelligence** to review and separately approve an NVD request for a public CVE ID. Open **Reports**, choose **Prepare export preview**, and review the JSON, Markdown, or print preview before saving.
 6. To prepare for offline use, open **Overview** while online and choose **Prepare offline assets**. Wait for offline readiness before disconnecting.
 
 ## Testing and evaluation
@@ -131,11 +131,14 @@ The browser verification used a separate Playwright harness outside the reposito
 
 | Verified test run | Result |
 | --- | --- |
-| Enabled JavaScript browser regression suite | 223 passed, 0 failed, one disabled-build-only check skipped |
-| Separate targeted privacy and consent workflow | 16 passed, with coverage overlapping the broader browser verification |
+| Controlled JavaScript browser regressions | 238 passed across 15 suites |
 | Native Python security and privacy tests | 70 passed |
 | Offline-cache tests | Eight passed |
-| Production checks | Lint and build passed. All 10 offline manifest hashes matched. The 11-file production scan found zero credential or development-helper matches. |
+| Production checks | Lint and build passed. All 10 offline manifest hashes matched. Browser checks covered offline preparation and repair, cold reload, synthetic detection, reports, and an intercepted NVD lookup. |
+
+### On-device verification
+
+Two genuine Chrome runs using the synthetic OpenSSH fixture returned validated compact triage in **18.441 seconds** and **22.742 seconds**. The Firebase SDK reported `on_device` for both runs. The exact local model identity and complete network activity remain unverified.
 
 ### Hosted Flash-Lite verification
 
@@ -143,7 +146,7 @@ One consented synthetic investigation completed in **4.617 seconds**. The genuin
 
 ## Limitations
 
-- Genuine Gemini Nano 4 execution remains unverified and depends on compatible hardware and browser support.
+- Private AI requires compatible hardware, browser support, and a ready on-device model.
 - Cloud inference requires connectivity and explicit approval. Service availability and response times can vary.
 - Pattern-based privacy screening has limited coverage. Security findings and AI explanations require human interpretation.
 - Threat Intelligence requires connectivity for a new lookup. Previously retrieved results can be used within the current session.

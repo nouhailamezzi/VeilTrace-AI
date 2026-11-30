@@ -252,7 +252,7 @@ Python suite and browser-worker parity checks use the golden fixture to verify
 parser, detector, privacy, and payload validation behavior. Annotation labels
 stay separate from detector inputs.
 
-## Phase 2.6 compact Private AI verification
+## Compact Private AI triage and verification
 
 Private AI projects up to five evidence records into a compact prompt. The
 synthetic five-line OpenSSH example used a 792-character prompt. The app
@@ -263,7 +263,7 @@ references to supplied evidence. The 120-second deadline and user cancellation
 discard late results. A second in-flight Private AI operation is blocked
 within the same investigation service.
 
-Synthetic Chrome testing produced validated results in 18.441 s and 22.742 s.
+Two genuine Chrome runs using the synthetic OpenSSH fixture produced validated results in **18.441 seconds** and **22.742 seconds**.
 Both reported the Firebase SDK source on_device. Chrome did not report the
 exact model identity. The session produced two reports, so the single-attempt
 protocol was not satisfied. Network monitoring was opened, but there is no
@@ -271,7 +271,7 @@ complete retained trace for the live runs. The SDK source establishes local
 generation, while absence of all external requests during the runs remains
 unverified. Controlled network tests are separate from this live observation.
 
-The UI and shareable JSON and Markdown exports separate deterministic Python
+The UI and screened JSON, Markdown, and print-to-PDF reports separate deterministic Python
 incident facts and severity from AI-generated summaries, risk assessments,
 explanations and recommendations. Shareable exports replace evidence IDs
 with report-local aliases. The cloud consent flow and App Check configuration
